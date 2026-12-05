@@ -1,0 +1,29 @@
+{
+  "name": "cardvault-tcg",
+  "version": "2.0.0",
+  "description": "CardVault TCG - Yu-Gi-Oh! Portfolio & Wants Market Tracker con CardTrader API Live",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "migrate:cloud": "node scripts/migrate-local-to-cloud.js"
+  },
+  "keywords": [
+    "yugioh",
+    "tcg",
+    "cardtrader",
+    "cardmarket",
+    "tracker",
+    "portfolio"
+  ],
+  "author": "Fgavagnin",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "@libsql/client": "^0.14.0",
+    "dotenv": "^16.4.5"
+  }
+}

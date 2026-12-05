@@ -1,0 +1,1289 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CardVault TCG • Yu-Gi-Oh! Portfolio, Market Monitor & Wants</title>
+  <meta name="description" content="Dashboard avanzata per il monitoraggio del portafoglio e lista wants di Yu-Gi-Oh!, con refresh bilanciato prezzi e sincronizzazione con file CSV.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=2.5">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header" id="main-header">
+      <div class="header-left">
+        <div class="logo-badge">
+          <svg class="logo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+            <polyline points="2 17 12 22 22 17"></polyline>
+            <polyline points="2 12 12 17 22 12"></polyline>
+          </svg>
+          <span class="logo-text">CARDVAULT <span class="logo-highlight">TCG</span></span>
+        </div>
+        <div class="header-title-wrap">
+          <h1 id="app-heading">Yu-Gi-Oh! Market Monitor & Portfolio</h1>
+          <p class="header-subtitle">Monitoraggio valore bilanciato, analisi trend e sincronizzazione file CSV</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <!-- Refresh Button & Controls -->
+        <div class="refresh-controls-wrap">
+          <button type="button" class="btn btn-refresh" id="btn-refresh-prices" title="Ricalcola e aggiorna quotazioni di mercato e trend">
+            <svg class="btn-icon icon-spin" id="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"></path>
+            </svg>
+            <span>Aggiorna Mercato</span>
+          </button>
+          
+          <div class="auto-refresh-box" title="Intervallo di auto-refresh prezzi">
+            <label for="auto-refresh-select">Auto:</label>
+            <select id="auto-refresh-select" class="auto-select">
+              <option value="off">Spento</option>
+              <option value="5">5 min</option>
+              <option value="15">15 min</option>
+              <option value="30">30 min</option>
+            </select>
+          </div>
+        </div>
+
+        <button type="button" class="btn btn-ct-sync" id="btn-sync-cardtrader" title="Interroga l'API ufficiale di CardTrader per sincronizzare tutti i prezzi reali e salvarli nel CSV">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+          <span id="btn-sync-ct-text">⚡ Sincronizza CardTrader (Live)</span>
+        </button>
+
+        <button type="button" class="btn btn-marketplaces-sync" id="btn-sync-marketplaces" title="Interroga JustTCG (Prezzi Cardmarket Min & Trend) e YGOPRODeck (Artwork HD & Prezzi Globali)">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="2" y1="12" x2="22" y2="12"></line>
+            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1 4-10 15.3 15.3 0 0 1 4-10z"></path>
+          </svg>
+          <span id="btn-sync-mp-text">🌐 Sincronizza Cardmarket & Mercati</span>
+        </button>
+
+        <!-- JustTCG Monthly Quota Indicator (Appears when >= 500 calls used) -->
+        <div id="justtcg-quota-pill" class="justtcg-quota-pill" style="display: none;" title="Chiamate JustTCG rimanenti questo mese (Reset il 1° del mese)">
+          <span class="jqp-icon">🌐</span>
+          <span class="jqp-text">JustTCG: <strong id="jqp-remaining">1000</strong> rimaste</span>
+          <span class="jqp-badge" id="jqp-badge">0 / 1000</span>
+        </div>
+
+        <button type="button" class="btn btn-secondary" id="btn-open-api-config" title="Configura token CardTrader e JustTCG API">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2-2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>⚙️ API</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="btn-save-disk" title="Salva modifiche direttamente sul file CSV">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+            <polyline points="17 21 17 13 7 13 7 21"></polyline>
+            <polyline points="7 3 7 8 15 8"></polyline>
+          </svg>
+          <span id="btn-save-disk-text">Salva su File CSV</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="btn-import-csv" title="Importa file CSV">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Importa CSV</span>
+        </button>
+        <input type="file" id="csv-file-input" accept=".csv" style="display: none;">
+
+        <button type="button" class="btn btn-secondary" id="btn-export-csv" title="Esporta dati in CSV">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>Esporta CSV</span>
+        </button>
+
+        <button type="button" class="btn btn-primary" id="btn-open-add-modal" title="Aggiungi una nuova carta">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span id="btn-add-text">Aggiungi Carta</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="btn-lock-session" title="Blocca sessione con 2FA">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          <span>🔒 Blocca</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Sub-header Navigation Tabs & Status -->
+    <div class="nav-tabs-bar">
+      <div class="nav-tabs-list" role="tablist">
+        <button type="button" class="nav-tab-btn active" id="tab-portfolio" role="tab" aria-selected="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="7" width="20" height="14" rx="2" ry="2"></rect>
+            <path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path>
+          </svg>
+          <span>Mio Portfolio (Possedute)</span>
+          <span class="tab-badge" id="tab-count-portfolio">29</span>
+        </button>
+
+        <button type="button" class="nav-tab-btn" id="tab-wants" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle>
+            <circle cx="12" cy="12" r="6"></circle>
+            <circle cx="12" cy="12" r="2"></circle>
+          </svg>
+          <span>Lista Wants (Wishlist)</span>
+          <span class="tab-badge wants-badge" id="tab-count-wants">5</span>
+        </button>
+      </div>
+
+      <div class="sync-status-indicator" id="sync-status-badge">
+        <span class="sync-dot" id="sync-indicator-dot"></span>
+        <span id="sync-status-label">Controllo sincronizzazione...</span>
+      </div>
+    </div>
+
+    <!-- Brand / TCG Universe Filter Bar -->
+    <div class="brand-filter-container">
+      <div class="brand-filter-bar" id="brand-filter-bar" role="tablist" aria-label="Filtra per gioco/brand">
+        <button type="button" class="brand-pill active" data-brand="all" id="brand-pill-all">
+          <span class="brand-pill-icon">🌐</span>
+          <span class="brand-pill-title">Tutti i Giochi</span>
+          <span class="brand-pill-count" id="brand-count-all">36</span>
+        </button>
+        <button type="button" class="brand-pill" data-brand="yugioh" id="brand-pill-yugioh">
+          <span class="brand-pill-icon">🎴</span>
+          <span class="brand-pill-title">Yu-Gi-Oh!</span>
+          <span class="brand-pill-count" id="brand-count-yugioh">36</span>
+        </button>
+        <button type="button" class="brand-pill" data-brand="pokemon" id="brand-pill-pokemon">
+          <span class="brand-pill-icon">⚡</span>
+          <span class="brand-pill-title">Pokémon</span>
+          <span class="brand-pill-count" id="brand-count-pokemon">0</span>
+        </button>
+        <button type="button" class="brand-pill" data-brand="magic" id="brand-pill-magic">
+          <span class="brand-pill-icon">🧙</span>
+          <span class="brand-pill-title">Magic: The Gathering</span>
+          <span class="brand-pill-count" id="brand-count-magic">0</span>
+        </button>
+        <button type="button" class="brand-pill" data-brand="riftbound" id="brand-pill-riftbound">
+          <span class="brand-pill-icon">⚔️</span>
+          <span class="brand-pill-title">Riftbound</span>
+          <span class="brand-pill-count" id="brand-count-riftbound">0</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- ============================================== -->
+    <!-- SECTION 1: PORTFOLIO (CARTE POSSEDUTE)        -->
+    <!-- ============================================== -->
+    <div id="section-portfolio" class="view-section active">
+      <!-- Stats & KPI Bar Portfolio -->
+      <section class="kpi-grid" id="kpi-section" aria-label="Indicatori di performance del portafoglio">
+        <div class="kpi-card highlight-card">
+          <div class="kpi-label">Valore Stimato Portafoglio (Trend)</div>
+          <div class="kpi-value" id="kpi-total-trend">€ 0,00</div>
+          <div class="kpi-sub">Media Minima: <strong id="kpi-total-min">€ 0,00</strong></div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-header-row">
+            <span class="kpi-label">Bacini di Monitoraggio</span>
+            <span class="kpi-tag">3 Mercati</span>
+          </div>
+          <div class="kpi-market-breakdown">
+            <div class="market-pill cm" title="Cardmarket Trend Totale">
+              <span class="mp-name">Cardmarket</span>
+              <span class="mp-val" id="kpi-cm-total">€ 0,00</span>
+            </div>
+            <div class="market-pill ct" title="CardTrader Trend Totale">
+              <span class="mp-name">CardTrader</span>
+              <span class="mp-val" id="kpi-ct-total">€ 0,00</span>
+            </div>
+            <div class="market-pill eb" title="eBay Trend Totale">
+              <span class="mp-name">eBay</span>
+              <span class="mp-val" id="kpi-eb-total">€ 0,00</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-header-row">
+            <span class="kpi-label">Barometro Trend</span>
+            <span class="kpi-tag" id="kpi-cards-count">0 Carte</span>
+          </div>
+          <div class="trend-bars-wrapper">
+            <div class="trend-stat-row">
+              <div class="trend-stat green">
+                <span class="trend-dot green"></span>
+                <span class="ts-label">In Rialzo ↗</span>
+                <strong id="kpi-trend-up">0</strong>
+              </div>
+              <div class="trend-stat neutral">
+                <span class="trend-dot neutral"></span>
+                <span class="ts-label">Stabili ↔</span>
+                <strong id="kpi-trend-stable">0</strong>
+              </div>
+              <div class="trend-stat red">
+                <span class="trend-dot red"></span>
+                <span class="ts-label">In Calo ↘</span>
+                <strong id="kpi-trend-down">0</strong>
+              </div>
+            </div>
+            <div class="trend-progress-track" id="kpi-trend-bar">
+              <div class="tp-seg tp-up" style="width: 50%;"></div>
+              <div class="tp-seg tp-stable" style="width: 30%;"></div>
+              <div class="tp-seg tp-down" style="width: 20%;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-card top-grail-card">
+          <div class="kpi-label">Top Value Grail</div>
+          <div class="grail-title" id="kpi-top-card-name">-</div>
+          <div class="grail-meta" id="kpi-top-card-meta">-</div>
+          <div class="grail-price" id="kpi-top-card-val">€ 0,00</div>
+        </div>
+      </section>
+
+      <!-- ============================================== -->
+      <!-- INTERACTIVE PORTFOLIO ALLOCATION DONUT CHART   -->
+      <!-- ============================================== -->
+      <section class="allocation-chart-card" id="allocation-chart-section">
+        <div class="chart-card-header">
+          <div class="chart-header-title-wrap">
+            <span class="chart-header-icon">🥧</span>
+            <div>
+              <h3 class="chart-card-title">Ripartizione del Valore & Allocazione Portafoglio</h3>
+              <p class="chart-card-subtitle">Impatto percentuale di ogni carta sul totale • Disattiva o attiva le carte per simulare i conteggi</p>
+            </div>
+          </div>
+          <div class="chart-header-controls">
+            <button type="button" class="btn btn-sm btn-chart-action" id="btn-chart-include-all" title="Includi tutte le carte nel calcolo totale">
+              <span>✅ Includi Tutte</span>
+            </button>
+            <button type="button" class="btn btn-sm btn-chart-action" id="btn-chart-exclude-all" title="Escludi tutte le carte dal calcolo totale">
+              <span>❌ Escludi Tutte</span>
+            </button>
+            <button type="button" class="btn btn-sm btn-chart-collapse" id="btn-toggle-chart" aria-expanded="true" title="Comprimi o espandi grafico">
+              <span id="chart-toggle-label">Nascondi Grafico ▴</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="chart-card-body" id="chart-card-body">
+          <!-- Donut SVG Area with Central Live Stats -->
+          <div class="donut-visual-container">
+            <div class="donut-wrapper" id="donut-wrapper">
+              <svg viewBox="0 0 320 320" class="donut-svg" id="donut-svg">
+                <!-- Slices dynamically rendered by JS -->
+              </svg>
+              <div class="donut-center-badge" id="donut-center-badge">
+                <span class="dcb-label">Valore Incluso</span>
+                <strong class="dcb-value" id="donut-center-val">€ 0,00</strong>
+                <span class="dcb-sub" id="donut-center-count">0 Carte</span>
+              </div>
+            </div>
+            <div class="donut-tooltip" id="donut-tooltip" style="display: none;"></div>
+          </div>
+
+          <!-- Breakdown List & Toggle Switches -->
+          <div class="breakdown-panel">
+            <div class="breakdown-panel-header">
+              <span class="bph-title">Classifica Peso & Impatto per Carta</span>
+              <span class="bph-info" id="breakdown-summary-info">36 carte incluse (100%)</span>
+            </div>
+            <div class="breakdown-scroll-list" id="breakdown-cards-list">
+              <!-- Dynamically populated card allocation rows with toggle checkboxes -->
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Toolbar: Search, Filters & View Toggle (Portfolio) -->
+      <section class="toolbar-section" id="toolbar-portfolio">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="text" id="search-input" placeholder="Cerca per nome carta, codice (es. SOI-IT001), espansione o rarità..." autocomplete="off">
+          <button type="button" id="search-clear-btn" class="clear-btn" title="Cancella ricerca" style="display:none;">&times;</button>
+        </div>
+
+        <div class="filters-row">
+          <div class="filter-group">
+            <label for="filter-rarity">Rarità:</label>
+            <select id="filter-rarity" class="filter-select">
+              <option value="all">Tutte le Rarità</option>
+            </select>
+          </div>
+
+          <div class="filter-group">
+            <label for="filter-set">Espansione:</label>
+            <select id="filter-set" class="filter-select">
+              <option value="all">Tutti i Set</option>
+            </select>
+          </div>
+
+          <div class="filter-group">
+            <label for="filter-condition">Condizione:</label>
+            <select id="filter-condition" class="filter-select">
+              <option value="all">Tutte le Condizioni</option>
+            </select>
+          </div>
+
+          <div class="filter-group">
+            <label for="filter-trend">Trend Mercato:</label>
+            <select id="filter-trend" class="filter-select">
+              <option value="all">Tutti i Trend</option>
+              <option value="up">↗ In Rialzo / Bullish</option>
+              <option value="stable">↔ Stabile / Neutral</option>
+              <option value="down">↘ In Calo / Bearish</option>
+            </select>
+          </div>
+
+          <div class="filter-group">
+            <label for="sort-by">Ordina per:</label>
+            <select id="sort-by" class="filter-select">
+              <option value="num-asc">N° File (Predefinito)</option>
+              <option value="updated-desc">🕒 Ultima Modifica (Più recenti)</option>
+              <option value="updated-asc">🕒 Ultima Modifica (Meno recenti)</option>
+              <option value="price-desc">Prezzo Trend (Più Alto)</option>
+              <option value="price-asc">Prezzo Trend (Più Basso)</option>
+              <option value="min-desc">Prezzo Minimo (Più Alto)</option>
+              <option value="name-asc">Nome Carta (A - Z)</option>
+              <option value="trend-up">Trend (In rialzo prima)</option>
+              <option value="trend-down">Trend (In calo prima)</option>
+            </select>
+          </div>
+
+          <div class="view-toggles">
+            <button type="button" class="btn-toggle active" id="view-mode-table" title="Vista Tabella Dettagliata">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="3" y1="6" x2="21" y2="6"></line>
+                <line x1="3" y1="12" x2="21" y2="12"></line>
+                <line x1="3" y1="18" x2="21" y2="18"></line>
+              </svg>
+            </button>
+            <button type="button" class="btn-toggle" id="view-mode-cards" title="Vista Schede Collezionista">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="7" height="7"></rect>
+                <rect x="14" y="3" width="7" height="7"></rect>
+                <rect x="14" y="14" width="7" height="7"></rect>
+                <rect x="3" y="14" width="7" height="7"></rect>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Content: Table View (Portfolio) -->
+      <main class="content-area" id="main-content">
+        <div class="table-container" id="table-view-container">
+          <table class="market-table" id="cards-table">
+            <thead>
+              <tr>
+                <th class="col-calc" title="Includi / Escludi carta dal totale portfolio">
+                  <input type="checkbox" id="header-toggle-all-calc" class="table-header-checkbox" checked title="Includi / Escludi tutte dal calcolo">
+                </th>
+                <th class="col-num">#</th>
+                <th class="col-card">Carta & Dettagli</th>
+                <th class="col-rarity">Rarità & Set</th>
+                <th class="col-cond">Cond. / Lingua</th>
+                <th class="col-market">Cardmarket</th>
+                <th class="col-market">CardTrader</th>
+                <th class="col-market col-ebay">eBay Monitor</th>
+                <th class="col-media">Media Globale</th>
+                <th class="col-trend">Trend</th>
+                <th class="col-actions">Azioni</th>
+              </tr>
+            </thead>
+            <tbody id="cards-table-body">
+              <!-- Dynamically rendered rows -->
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Grid Cards View (Portfolio) -->
+        <div class="cards-grid" id="cards-grid-container" style="display: none;">
+          <!-- Dynamically rendered card tiles -->
+        </div>
+
+        <!-- Empty State (Portfolio) -->
+        <div class="empty-state" id="empty-state" style="display: none;">
+          <svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="8" y1="12" x2="16" y2="12"></line>
+          </svg>
+          <h3>Nessuna carta trovata</h3>
+          <p>Nessun elemento corrisponde ai filtri selezionati o alla ricerca corrente.</p>
+          <button type="button" class="btn btn-secondary" id="btn-reset-filters">Ripristina Filtri</button>
+        </div>
+      </main>
+    </div>
+
+    <!-- ============================================== -->
+    <!-- SECTION 2: WANTS (WISHLIST & CARTE CERCATE)   -->
+    <!-- ============================================== -->
+    <div id="section-wants" class="view-section" style="display: none;">
+      <!-- Stats & KPI Bar Wants -->
+      <section class="kpi-grid" id="kpi-wants-section" aria-label="Indicatori della Wishlist Wants">
+        <div class="kpi-card highlight-card">
+          <div class="kpi-label">Budget Desiderato Totale (Target)</div>
+          <div class="kpi-value" id="kpi-wants-target-total">€ 0,00</div>
+          <div class="kpi-sub">Miglior Prezzo di Mercato: <strong id="kpi-wants-best-total">€ 0,00</strong></div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-header-row">
+            <span class="kpi-label">Bilancio Target vs Mercato</span>
+            <span class="kpi-tag" id="kpi-wants-count">0 Wants</span>
+          </div>
+          <div class="wants-diff-metric">
+            <span class="wdm-label">Delta Spesa Totale:</span>
+            <span class="wdm-value" id="kpi-wants-delta">€ 0,00</span>
+          </div>
+          <div class="wants-diff-sub" id="kpi-wants-delta-sub">Differenza rispetto al tuo budget prefissato</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-header-row">
+            <span class="kpi-label">Alert Opportunità di Acquisto</span>
+            <span class="kpi-tag">Deal Radar</span>
+          </div>
+          <div class="wants-deals-row">
+            <div class="deal-pill green" title="Carte attualmente al di sotto del prezzo target">
+              <span class="dp-count" id="kpi-wants-deals-count">0</span>
+              <span class="dp-label">Sotto Target ✅ (Affari)</span>
+            </div>
+            <div class="deal-pill amber" title="Carte con prezzo sopra il target desiderato">
+              <span class="dp-count" id="kpi-wants-over-count">0</span>
+              <span class="dp-label">Sopra Budget ⚠️</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-card top-grail-card">
+          <div class="kpi-label">Top Want Prioritario</div>
+          <div class="grail-title" id="kpi-top-want-name">-</div>
+          <div class="grail-meta" id="kpi-top-want-meta">-</div>
+          <div class="grail-price" id="kpi-top-want-val">€ 0,00</div>
+        </div>
+      </section>
+
+      <!-- Toolbar Wants -->
+      <section class="toolbar-section" id="toolbar-wants">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="text" id="search-wants-input" placeholder="Cerca nella lista Wants per nome, codice o rarità..." autocomplete="off">
+          <button type="button" id="search-wants-clear-btn" class="clear-btn" title="Cancella ricerca" style="display:none;">&times;</button>
+        </div>
+
+        <div class="filters-row">
+          <div class="filter-group">
+            <label for="filter-wants-status">Stato Prezzo:</label>
+            <select id="filter-wants-status" class="filter-select">
+              <option value="all">Tutte le Carte Wants</option>
+              <option value="deal">✅ Sotto Target / Affare Trovato</option>
+              <option value="over">⚠️ Sopra Target Desiderato</option>
+            </select>
+          </div>
+
+          <div class="filter-group">
+            <label for="filter-wants-rarity">Rarità:</label>
+            <select id="filter-wants-rarity" class="filter-select">
+              <option value="all">Tutte le Rarità</option>
+            </select>
+          </div>
+
+          <div class="filter-group">
+            <label for="sort-wants-by">Ordina per:</label>
+            <select id="sort-wants-by" class="filter-select">
+              <option value="target-desc">Prezzo Target (Più Alto)</option>
+              <option value="target-asc">Prezzo Target (Più Basso)</option>
+              <option value="updated-desc">🕒 Ultima Modifica (Più recenti)</option>
+              <option value="updated-asc">🕒 Ultima Modifica (Meno recenti)</option>
+              <option value="best-price-asc">Miglior Prezzo Mercato (Più Economico)</option>
+              <option value="deal-saving">Maggior Risparmio (€ Sotto Target)</option>
+              <option value="name-asc">Nome Carta (A - Z)</option>
+            </select>
+          </div>
+
+          <div class="view-toggles">
+            <button type="button" class="btn-toggle active" id="view-mode-wants-table" title="Vista Tabella Wants">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="3" y1="6" x2="21" y2="6"></line>
+                <line x1="3" y1="12" x2="21" y2="12"></line>
+                <line x1="3" y1="18" x2="21" y2="18"></line>
+              </svg>
+            </button>
+            <button type="button" class="btn-toggle" id="view-mode-wants-cards" title="Vista Schede Wants">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="7" height="7"></rect>
+                <rect x="14" y="3" width="7" height="7"></rect>
+                <rect x="14" y="14" width="7" height="7"></rect>
+                <rect x="3" y="14" width="7" height="7"></rect>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Wants Content -->
+      <main class="content-area" id="wants-main-content">
+        <div class="table-container" id="wants-table-view-container">
+          <table class="market-table" id="wants-table">
+            <thead>
+              <tr>
+                <th class="col-num">#</th>
+                <th class="col-card">Carta Desiderata</th>
+                <th class="col-rarity">Rarità & Set</th>
+                <th class="col-cond">Condizione Cercata</th>
+                <th class="col-target">Prezzo Target</th>
+                <th class="col-market">Cardmarket</th>
+                <th class="col-market">CardTrader</th>
+                <th class="col-market col-ebay">eBay</th>
+                <th class="col-best">Miglior Offerta</th>
+                <th class="col-status">Status Budget</th>
+                <th class="col-actions">Azioni</th>
+              </tr>
+            </thead>
+            <tbody id="wants-table-body">
+              <!-- Dynamically rendered rows -->
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Wants Grid View -->
+        <div class="cards-grid" id="wants-grid-container" style="display: none;">
+          <!-- Dynamically rendered wants tiles -->
+        </div>
+
+        <!-- Empty State (Wants) -->
+        <div class="empty-state" id="wants-empty-state" style="display: none;">
+          <svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="12" cy="12" r="10"></circle>
+            <circle cx="12" cy="12" r="6"></circle>
+            <circle cx="12" cy="12" r="2"></circle>
+          </svg>
+          <h3>Nessuna carta nella Lista Wants</h3>
+          <p>Aggiungi carte che desideri monitorare impostando il tuo prezzo target di acquisto.</p>
+          <button type="button" class="btn btn-primary" id="btn-add-first-want">+ Aggiungi Primo Want</button>
+        </div>
+      </main>
+    </div>
+
+    <!-- Footer -->
+    <footer class="app-footer">
+      <div class="footer-left">
+        <span>CardVault TCG • Sincronizzato con <code>Listino_Prezzi_Yugioh_Cardmarket_CardTrader.csv</code></span>
+      </div>
+      <div class="footer-right">
+        <button type="button" class="footer-link-btn" id="btn-reset-baseline" style="margin-right: 14px;">Ripristina Valori Base</button>
+        <button type="button" class="footer-link-btn" id="btn-restore-default">Ripristina Archivio Originale CSV</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Modal: Add / Edit Card (Portfolio) -->
+  <div class="modal-backdrop" id="card-modal" style="display: none;" aria-hidden="true" role="dialog">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-title">Aggiungi Nuova Carta nel Portfolio</h2>
+        <button type="button" class="modal-close-btn" id="btn-close-modal" aria-label="Chiudi modale">&times;</button>
+      </div>
+
+      <div class="modal-timestamp-badge" id="card-modal-timestamp"></div>
+
+      <form id="card-form" class="modal-form">
+        <input type="hidden" id="form-card-id">
+        <input type="hidden" id="form-card-blueprint-id">
+        <input type="hidden" id="form-card-trader-url">
+        <input type="hidden" id="form-card-ygoprodeck-url">
+        <input type="hidden" id="form-card-image-url">
+        <input type="hidden" id="form-card-image-url-large">
+        <input type="hidden" id="form-card-image-url-cropped">
+        <input type="hidden" id="form-card-type">
+        <input type="hidden" id="form-card-desc">
+        <input type="hidden" id="form-card-archetype">
+        <input type="hidden" id="form-card-atk">
+        <input type="hidden" id="form-card-def">
+        <input type="hidden" id="form-card-level">
+        <input type="hidden" id="form-card-attribute">
+
+        <!-- CardTrader 1-Click Auto-Fill Box -->
+        <div class="autofill-box" id="card-autofill-box">
+          <div class="autofill-header">
+            <span class="autofill-icon">⚡</span>
+            <div>
+              <strong>Compilazione Automatica 1-Click con CardTrader & YGOPRODeck</strong>
+              <p class="autofill-sub">Incolla il link CardTrader o l'ID Blueprint per compilare automaticamente metadati, artwork HD e prezzi live di tutti i mercati!</p>
+            </div>
+          </div>
+          <div class="autofill-input-row">
+            <input type="text" id="form-autofill-url" class="autofill-input" placeholder="Incolla link CardTrader (es. https://www.cardtrader.com/it/cards/80186...) o ID Blueprint">
+            <button type="button" class="btn btn-ct-sync" id="btn-autofill-fetch" style="white-space: nowrap;">
+              <span id="autofill-btn-text">⚡ Compila Dati</span>
+            </button>
+          </div>
+          <div id="autofill-status-msg" class="autofill-status-msg" style="display: none;"></div>
+        </div>
+
+        <div class="form-grid">
+          <!-- Colonna 1: Dati Base -->
+          <div class="form-section">
+            <h3 class="form-section-title">Informazioni Carta</h3>
+            
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="form-game">Gioco / Brand *</label>
+                <select id="form-game" required>
+                  <option value="yugioh" selected>🎴 Yu-Gi-Oh!</option>
+                  <option value="pokemon">⚡ Pokémon</option>
+                  <option value="magic">🧙 Magic: The Gathering</option>
+                  <option value="riftbound">⚔️ Riftbound</option>
+                </select>
+              </div>
+              <div class="form-group flex-2">
+                <label for="form-name">Nome Carta *</label>
+                <input type="text" id="form-name" required placeholder="es. Uria / Charizard / Black Lotus">
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="form-english-name">Nome Ufficiale Inglese (per ricerche perfette su Cardmarket & CardTrader)</label>
+              <input type="text" id="form-english-name" placeholder="es. Uria, Lord of Searing Flames">
+            </div>
+
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="form-set">Espansione *</label>
+                <input type="text" id="form-set" required placeholder="es. Shadow of Infinity">
+              </div>
+              <div class="form-group flex-1">
+                <label for="form-code">Codice Carta *</label>
+                <input type="text" id="form-code" required placeholder="es. SOI-IT001">
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="form-rarity">Rarità *</label>
+                <input type="text" id="form-rarity" list="rarity-datalist" required placeholder="es. Ultimate Rare">
+                <datalist id="rarity-datalist">
+                  <option value="Quarter Century Secret Rare">
+                  <option value="Ultimate Rare">
+                  <option value="Ghost Rare">
+                  <option value="Secret Rare">
+                  <option value="Prismatic Secret Rare">
+                  <option value="Platinum Secret Rare">
+                  <option value="Ultra Rare">
+                  <option value="Super Rare">
+                  <option value="Rare">
+                  <option value="Common">
+                  <option value="Collector's Rare">
+                  <option value="Starlight Rare">
+                </datalist>
+              </div>
+              <div class="form-group flex-1">
+                <label for="form-edition">Edizione / Artwork</label>
+                <input type="text" id="form-edition" placeholder="es. 1ª Edizione / Alternate Art">
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="form-lang">Lingua *</label>
+                <select id="form-lang">
+                  <option value="Italiano (ITA)">Italiano (ITA)</option>
+                  <option value="Inglese (EN)">Inglese (EN)</option>
+                  <option value="Giapponese (JP)">Giapponese (JP)</option>
+                  <option value="Tedesco (DE)">Tedesco (DE)</option>
+                  <option value="Francese (FR)">Francese (FR)</option>
+                  <option value="Spagnolo (ES)">Spagnolo (ES)</option>
+                </select>
+              </div>
+              <div class="form-group flex-1">
+                <label for="form-condition">Condizione *</label>
+                <select id="form-condition">
+                  <option value="Near Mint">Near Mint (NM)</option>
+                  <option value="Excellent (EX)">Excellent (EX)</option>
+                  <option value="Good (GD)">Good (GD)</option>
+                  <option value="Light Played (LP)">Light Played (LP)</option>
+                  <option value="Played (PL)">Played (PL)</option>
+                  <option value="Poor (PO)">Poor (PO)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="form-notes">Note & Tag Collezionista</label>
+              <input type="text" id="form-notes" placeholder="es. Vintage Grail SOI Ultimate, Centratura ottima, ecc.">
+            </div>
+          </div>
+
+          <!-- Colonna 2: Mercati e Prezzi -->
+          <div class="form-section">
+            <h3 class="form-section-title">Valutazioni Bacini & Trend</h3>
+
+            <!-- Cardmarket -->
+            <div class="market-form-block cm-border">
+              <span class="mfb-tag cm-badge">Cardmarket</span>
+              <div class="form-row">
+                <div class="form-group flex-1">
+                  <label for="form-cm-min">Minimo (€)</label>
+                  <input type="number" step="0.01" min="0" id="form-cm-min" placeholder="0.00">
+                </div>
+                <div class="form-group flex-1">
+                  <label for="form-cm-trend">Trend (€)</label>
+                  <input type="number" step="0.01" min="0" id="form-cm-trend" placeholder="0.00">
+                </div>
+              </div>
+            </div>
+
+            <!-- CardTrader -->
+            <div class="market-form-block ct-border">
+              <span class="mfb-tag ct-badge">CardTrader</span>
+              <div class="form-row">
+                <div class="form-group flex-1">
+                  <label for="form-ct-min">Minimo (€)</label>
+                  <input type="number" step="0.01" min="0" id="form-ct-min" placeholder="0.00">
+                </div>
+                <div class="form-group flex-1">
+                  <label for="form-ct-trend">Trend (€)</label>
+                  <input type="number" step="0.01" min="0" id="form-ct-trend" placeholder="0.00">
+                </div>
+              </div>
+            </div>
+
+            <!-- eBay -->
+            <div class="market-form-block eb-border">
+              <span class="mfb-tag eb-badge">eBay Monitor</span>
+              <div class="form-row">
+                <div class="form-group flex-1">
+                  <label for="form-eb-min">Prezzo Base / Min (€)</label>
+                  <input type="number" step="0.01" min="0" id="form-eb-min" placeholder="0.00">
+                </div>
+                <div class="form-group flex-1">
+                  <label for="form-eb-trend">Venduto Recente / Trend (€)</label>
+                  <input type="number" step="0.01" min="0" id="form-eb-trend" placeholder="0.00">
+                </div>
+              </div>
+            </div>
+
+            <!-- Trend Direction -->
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="form-trend-status">Stato Trend *</label>
+                <select id="form-trend-status">
+                  <option value="up">↗ In Crescita / Rialzo (Bullish)</option>
+                  <option value="stable" selected>↔ Stabile / Consolidamento</option>
+                  <option value="down">↘ In Calo / Ribasso (Bearish)</option>
+                </select>
+              </div>
+              <div class="form-group flex-1">
+                <label for="form-trend-pct">Variazione Trend (%)</label>
+                <input type="number" step="0.1" id="form-trend-pct" placeholder="es. +12.5 o -5.0">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-modal">Annulla</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-card">Salva Carta</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Add / Edit Want Card -->
+  <div class="modal-backdrop" id="want-modal" style="display: none;" aria-hidden="true" role="dialog">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="want-modal-title">Aggiungi Carta alla Lista Wants</h2>
+        <button type="button" class="modal-close-btn" id="btn-close-want-modal" aria-label="Chiudi modale">&times;</button>
+      </div>
+
+      <div class="modal-timestamp-badge" id="want-modal-timestamp"></div>
+
+      <form id="want-form" class="modal-form">
+        <input type="hidden" id="form-want-id">
+        <input type="hidden" id="form-want-blueprint-id">
+        <input type="hidden" id="form-want-trader-url">
+        <input type="hidden" id="form-want-ygoprodeck-url">
+        <input type="hidden" id="form-want-image-url">
+        <input type="hidden" id="form-want-image-url-large">
+        <input type="hidden" id="form-want-image-url-cropped">
+        <input type="hidden" id="form-want-card-type">
+        <input type="hidden" id="form-want-desc">
+        <input type="hidden" id="form-want-archetype">
+        <input type="hidden" id="form-want-atk">
+        <input type="hidden" id="form-want-def">
+        <input type="hidden" id="form-want-level">
+        <input type="hidden" id="form-want-attribute">
+
+        <!-- CardTrader 1-Click Auto-Fill Box (Wants) -->
+        <div class="autofill-box" id="want-autofill-box">
+          <div class="autofill-header">
+            <span class="autofill-icon">⚡</span>
+            <div>
+              <strong>Compilazione Automatica 1-Click con CardTrader & YGOPRODeck</strong>
+              <p class="autofill-sub">Incolla il link CardTrader o l'ID Blueprint per importare istantaneamente il want con artwork HD e quotazioni minime!</p>
+            </div>
+          </div>
+          <div class="autofill-input-row">
+            <input type="text" id="want-form-autofill-url" class="autofill-input" placeholder="Incolla link CardTrader (es. https://www.cardtrader.com/it/cards/80186...) o ID Blueprint">
+            <button type="button" class="btn btn-ct-sync" id="want-btn-autofill-fetch" style="white-space: nowrap;">
+              <span id="want-autofill-btn-text">⚡ Compila Dati</span>
+            </button>
+          </div>
+          <div id="want-autofill-status-msg" class="autofill-status-msg" style="display: none;"></div>
+        </div>
+
+        <div class="form-grid">
+          <!-- Colonna 1: Dati Want -->
+          <div class="form-section">
+            <h3 class="form-section-title">Carta Desiderata</h3>
+            
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="want-form-game">Gioco / Brand *</label>
+                <select id="want-form-game" required>
+                  <option value="yugioh" selected>🎴 Yu-Gi-Oh!</option>
+                  <option value="pokemon">⚡ Pokémon</option>
+                  <option value="magic">🧙 Magic: The Gathering</option>
+                  <option value="riftbound">⚔️ Riftbound</option>
+                </select>
+              </div>
+              <div class="form-group flex-2">
+                <label for="want-form-name">Nome Carta *</label>
+                <input type="text" id="want-form-name" required placeholder="es. Drago Bianco / Charizard / Black Lotus">
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="want-form-english-name">Nome Ufficiale Inglese (per ricerche perfette su Cardmarket & CardTrader)</label>
+              <input type="text" id="want-form-english-name" placeholder="es. Blue-Eyes White Dragon">
+            </div>
+
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="want-form-set">Espansione *</label>
+                <input type="text" id="want-form-set" required placeholder="es. Leggenda del Drago Bianco">
+              </div>
+              <div class="form-group flex-1">
+                <label for="want-form-code">Codice Carta *</label>
+                <input type="text" id="want-form-code" required placeholder="es. LOB-I001">
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="want-form-rarity">Rarità *</label>
+                <input type="text" id="want-form-rarity" list="rarity-datalist" required placeholder="es. Ultra Rare">
+              </div>
+              <div class="form-group flex-1">
+                <label for="want-form-edition">Edizione Desiderata</label>
+                <input type="text" id="want-form-edition" placeholder="es. 1ª Edizione">
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="want-form-lang">Lingua Preferita *</label>
+                <select id="want-form-lang">
+                  <option value="Italiano (ITA)">Italiano (ITA)</option>
+                  <option value="Inglese (EN)">Inglese (EN)</option>
+                  <option value="Giapponese (JP)">Giapponese (JP)</option>
+                  <option value="Tedesco (DE)">Tedesco (DE)</option>
+                  <option value="Francese (FR)">Francese (FR)</option>
+                  <option value="Spagnolo (ES)">Spagnolo (ES)</option>
+                </select>
+              </div>
+              <div class="form-group flex-1">
+                <label for="want-form-condition">Condizione Minima *</label>
+                <select id="want-form-condition">
+                  <option value="Near Mint">Near Mint (NM)</option>
+                  <option value="Excellent (EX)">Excellent (EX)</option>
+                  <option value="Good (GD)">Good (GD)</option>
+                  <option value="Light Played (LP)">Light Played (LP)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-group target-budget-highlight">
+              <label for="want-form-target-price">🎯 Prezzo Target / Budget Massimo (€) *</label>
+              <input type="number" step="0.01" min="0" id="want-form-target-price" required placeholder="es. 350.00">
+              <small class="form-help">Ti avviseremo quando una quotazione sui mercati scende sotto questo valore!</small>
+            </div>
+
+            <div class="form-group">
+              <label for="want-form-notes">Note d'Acquisto</label>
+              <input type="text" id="want-form-notes" placeholder="es. Priorità alta per deck competitivo, cerca copia gradata...">
+            </div>
+          </div>
+
+          <!-- Colonna 2: Quotazioni Rilevate -->
+          <div class="form-section">
+            <h3 class="form-section-title">Quotazioni di Mercato Attuali</h3>
+
+            <!-- Cardmarket -->
+            <div class="market-form-block cm-border">
+              <span class="mfb-tag cm-badge">Cardmarket</span>
+              <div class="form-row">
+                <div class="form-group flex-1">
+                  <label for="want-form-cm-min">Miglior Offerta (€)</label>
+                  <input type="number" step="0.01" min="0" id="want-form-cm-min" placeholder="0.00">
+                </div>
+                <div class="form-group flex-1">
+                  <label for="want-form-cm-trend">Trend (€)</label>
+                  <input type="number" step="0.01" min="0" id="want-form-cm-trend" placeholder="0.00">
+                </div>
+              </div>
+            </div>
+
+            <!-- CardTrader -->
+            <div class="market-form-block ct-border">
+              <span class="mfb-tag ct-badge">CardTrader</span>
+              <div class="form-row">
+                <div class="form-group flex-1">
+                  <label for="want-form-ct-min">Miglior Offerta (€)</label>
+                  <input type="number" step="0.01" min="0" id="want-form-ct-min" placeholder="0.00">
+                </div>
+                <div class="form-group flex-1">
+                  <label for="want-form-ct-trend">Trend (€)</label>
+                  <input type="number" step="0.01" min="0" id="want-form-ct-trend" placeholder="0.00">
+                </div>
+              </div>
+            </div>
+
+            <!-- eBay -->
+            <div class="market-form-block eb-border">
+              <span class="mfb-tag eb-badge">eBay Monitor</span>
+              <div class="form-row">
+                <div class="form-group flex-1">
+                  <label for="want-form-eb-min">Compralo Subito Min (€)</label>
+                  <input type="number" step="0.01" min="0" id="want-form-eb-min" placeholder="0.00">
+                </div>
+                <div class="form-group flex-1">
+                  <label for="want-form-eb-trend">Venduto Recente (€)</label>
+                  <input type="number" step="0.01" min="0" id="want-form-eb-trend" placeholder="0.00">
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-want-modal">Annulla</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-want">Salva nei Wants</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+    <!-- Modal: Multi-Marketplace Live Sync Progress & Results (YGOPRODeck, JustTCG, Cardmarket, eBay) -->
+  <div class="modal-backdrop" id="mp-sync-modal" style="display: none;" aria-hidden="true" role="dialog">
+    <div class="modal-card" style="max-width: 700px;">
+      <div class="modal-header">
+        <h2 style="display: flex; align-items: center; gap: 8px;">
+          <span style="color: #0ea5e9;">🌐</span> Sincronizzazione Mercati Globali & Immagini HD
+        </h2>
+        <button type="button" class="modal-close-btn" id="btn-close-mp-modal" aria-label="Chiudi modale">&times;</button>
+      </div>
+
+      <div style="padding: 1.5rem;">
+        <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 1rem;">
+          Interroga <strong>YGOPRODeck API</strong> per scaricare gli artwork ufficiali in HD, i dati del mostro e verifica le quotazioni di mercato su <strong>Cardmarket</strong>, <strong>TCGplayer</strong> ed <strong>eBay</strong>.
+        </p>
+
+        <div class="ct-sync-progress-wrap">
+          <div class="ct-progress-header">
+            <span id="mp-progress-status-text">Avvio sincronizzazione mercati...</span>
+            <strong id="mp-progress-pct-text">0%</strong>
+          </div>
+          <div class="ct-progress-bar-bg">
+            <div class="ct-progress-bar-fill mp-fill" id="mp-progress-fill"></div>
+          </div>
+        </div>
+
+        <div class="ct-logs-container" id="mp-logs-box">
+          <!-- Live logs populate here -->
+        </div>
+
+        <div style="margin-top: 1.25rem; display: flex; justify-content: flex-end; gap: 10px;">
+          <button type="button" class="btn btn-secondary" id="btn-close-mp-done" style="display: none;">Chiudi e Mostra Portfolio</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: API & Provider Settings -->
+  <div class="modal-backdrop" id="api-config-modal" style="display: none;" aria-hidden="true" role="dialog">
+    <div class="modal-card" style="max-width: 580px;">
+      <div class="modal-header">
+        <h2 style="display: flex; align-items: center; gap: 8px;">
+          <span>⚙️</span> Configurazione Provider & Token API
+        </h2>
+        <button type="button" class="modal-close-btn" id="btn-close-api-modal" aria-label="Chiudi modale">&times;</button>
+      </div>
+
+      <div style="padding: 1.5rem;">
+        <div class="api-provider-card">
+          <div class="apc-header">
+            <strong>🃏 YGOPRODeck API</strong>
+            <span class="badge-status-ok">Attivo (100% Gratuito)</span>
+          </div>
+          <p class="apc-desc">Fornisce artwork originali in HD, tipo mostro, testo carte e prezzi base globali. Non richiede chiavi API.</p>
+        </div>
+
+        <div class="api-provider-card" style="margin-top: 1rem;">
+          <div class="apc-header">
+            <strong>⚡ CardTrader API v2</strong>
+            <span class="badge-status-ok" id="status-cardtrader-badge">Connesso</span>
+          </div>
+          <p class="apc-desc">Autenticazione ufficiale per prezzi minimi reali, trend e listings in Europa.</p>
+          <div class="form-group" style="margin-top: 0.5rem;">
+            <label for="input-cardtrader-token">Token Bearer CardTrader</label>
+            <input type="password" id="input-cardtrader-token" placeholder="Incolla token CardTrader..." class="form-input">
+          </div>
+        </div>
+
+        <div class="api-provider-card" style="margin-top: 1rem;">
+          <div class="apc-header">
+            <strong>🌐 JustTCG API (Cardmarket & TCGplayer)</strong>
+            <span class="badge-status-opt" id="status-justtcg-badge">Configurato</span>
+          </div>
+          <p class="apc-desc">Aggregatore per consultare i prezzi Cardmarket per set/rarità senza blocchi Cloudflare (1.000 req/mese gratis su justtcg.com).</p>
+          <div class="form-group" style="margin-top: 0.5rem;">
+            <label for="input-justtcg-key">API Key JustTCG</label>
+            <input type="password" id="input-justtcg-key" placeholder="Incolla API Key JustTCG..." class="form-input">
+          </div>
+
+          <!-- JustTCG Monthly Quota Monitor Box -->
+          <div id="justtcg-quota-box" class="justtcg-quota-box" style="margin-top: 0.85rem; padding: 12px; background: rgba(15, 23, 42, 0.6); border: 1px solid var(--border-color); border-radius: var(--radius-md);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <span style="font-size: 0.82rem; color: var(--text-secondary);">📊 Utilizzo Mensile Gratuito:</span>
+              <strong id="justtcg-quota-count-text" style="font-size: 0.86rem; color: #38bdf8;">0 / 1000 usate</strong>
+            </div>
+            <div class="justtcg-progress-bg" style="width: 100%; height: 8px; background: #0f172a; border-radius: 4px; overflow: hidden; border: 1px solid rgba(255,255,255,0.06);">
+              <div id="justtcg-progress-fill" style="width: 0%; height: 100%; background: #10b981; transition: width 0.3s ease;"></div>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 0.75rem; color: var(--text-muted);">
+              <span>Disponibili: <strong id="justtcg-quota-remaining-text" style="color: var(--text-primary);">1000</strong></span>
+              <span id="justtcg-quota-reset-text">Prossimo azzeramento: 1 del mese</span>
+            </div>
+            <div id="justtcg-quota-warning-banner" style="display: none; margin-top: 8px; padding: 6px 10px; background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 4px; font-size: 0.75rem; color: #fbbf24;">
+              ⚠️ Superata la soglia di 500 chiamate. Monitoraggio rimanenze attivo.
+            </div>
+          </div>
+        </div>
+
+        <div style="margin-top: 1.5rem; display: flex; justify-content: flex-end; gap: 10px;">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-api-modal">Annulla</button>
+          <button type="button" class="btn btn-primary" id="btn-save-api-config">Salva Impostazioni API</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Card HD Lightbox & Details -->
+  <div class="modal-backdrop" id="card-lightbox-modal" style="display: none;" aria-hidden="true" role="dialog">
+    <div class="modal-card lightbox-card" style="max-width: 780px;">
+      <div class="lightbox-layout">
+        <div class="lightbox-image-wrap">
+          <img id="lightbox-img" src="" alt="Carta Yu-Gi-Oh! HD" class="lightbox-img">
+          <div class="lightbox-foil-fx"></div>
+        </div>
+        <div class="lightbox-info-wrap">
+          <div class="lightbox-header">
+            <h2 id="lightbox-name">Nome Carta</h2>
+            <button type="button" class="modal-close-btn" id="btn-close-lightbox" aria-label="Chiudi">&times;</button>
+          </div>
+          <div id="lightbox-sub" class="lightbox-meta">RA04-IT038 • Quarter Century Stampede</div>
+          <div id="lightbox-tags" class="lightbox-tags"></div>
+          <div id="lightbox-timestamp" class="lightbox-timestamp-badge"></div>
+          
+          <div class="lightbox-desc-box" id="lightbox-desc-box">
+            <h4>Effetto / Descrizione</h4>
+            <p id="lightbox-desc">Caricamento testo...</p>
+          </div>
+
+          <div class="lightbox-prices-section">
+            <h4>Quotazioni Live Rilevate</h4>
+            <div class="lightbox-prices-grid" id="lightbox-prices-grid">
+              <!-- Populated dynamically -->
+            </div>
+          </div>
+
+          <div class="lightbox-links-row" id="lightbox-links-row">
+            <!-- Market links -->
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: CardTrader Live Sync Progress & Results -->
+  <div class="modal-backdrop" id="ct-sync-modal" style="display: none;" aria-hidden="true" role="dialog">
+    <div class="modal-card" style="max-width: 680px;">
+      <div class="modal-header">
+        <h2 style="display: flex; align-items: center; gap: 8px;">
+          <span style="color: #ea580c;">⚡</span> Sincronizzazione Ufficiale CardTrader API
+        </h2>
+        <button type="button" class="modal-close-btn" id="btn-close-ct-modal" aria-label="Chiudi modale">&times;</button>
+      </div>
+
+      <div style="padding: 1.5rem;">
+        <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 1rem;">
+          Connessione diretta tramite token utente <strong>Fgavagnin</strong>. Vengono interrogate le inserzioni in tempo reale su <em>CardTrader Marketplace</em> per tutte le carte nel portfolio.
+        </p>
+
+        <div class="ct-sync-progress-wrap">
+          <div class="ct-progress-header">
+            <span id="ct-progress-status-text">Avvio sincronizzazione...</span>
+            <strong id="ct-progress-pct-text">0%</strong>
+          </div>
+          <div class="ct-progress-bar-bg">
+            <div class="ct-progress-bar-fill" id="ct-progress-fill"></div>
+          </div>
+        </div>
+
+        <div class="ct-logs-container" id="ct-logs-box">
+          <!-- Live logs populate here -->
+        </div>
+
+        <div style="margin-top: 1.25rem; display: flex; justify-content: flex-end; gap: 10px;">
+          <button type="button" class="btn btn-secondary" id="btn-close-ct-done" style="display: none;">Chiudi e Torna al Portfolio</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: 2FA Authentication Overlay & Setup (PIN + Google Authenticator) -->
+  <div class="auth-overlay-backdrop" id="auth-modal" style="display: none;" aria-hidden="true" role="dialog">
+    <div class="auth-card" id="auth-login-card" style="display: block;">
+      <div class="auth-header">
+        <div class="auth-icon-shield">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <polyline points="9 12 11 14 15 10"></polyline>
+          </svg>
+        </div>
+        <h2>Accesso Protetto 2FA</h2>
+        <p class="auth-subtitle">Inserisci il tuo PIN / Password e il codice dall'app Authenticator</p>
+      </div>
+
+      <form id="auth-login-form" class="auth-form-body">
+        <div class="auth-form-group">
+          <label for="auth-input-password">Master PIN / Password</label>
+          <div class="auth-input-wrap">
+            <input type="password" id="auth-input-password" placeholder="Inserisci il tuo PIN o password" required autocomplete="current-password">
+            <button type="button" class="auth-toggle-pwd" id="btn-toggle-pwd" aria-label="Mostra/Nascondi password">👁️</button>
+          </div>
+        </div>
+
+        <div class="auth-form-group" id="auth-otp-group">
+          <label for="auth-input-otp">Codice OTP a 6 Cifre</label>
+          <input type="text" id="auth-input-otp" class="auth-otp-input" placeholder="123 456" maxlength="7" pattern="[0-9 ]*" inputmode="numeric" required autocomplete="one-time-code">
+          <span class="auth-input-hint">Da Google Authenticator, Microsoft Authenticator o Apple</span>
+        </div>
+
+        <div class="auth-checkbox-row">
+          <label class="auth-checkbox-label">
+            <input type="checkbox" id="auth-remember-me" checked>
+            <span>Ricorda questo dispositivo (30 giorni)</span>
+          </label>
+        </div>
+
+        <div id="auth-error-msg" class="auth-error-alert" style="display: none;"></div>
+
+        <button type="submit" class="btn btn-primary btn-auth-submit" id="btn-submit-login">
+          <span>🔒 Sblocca CardVault</span>
+        </button>
+
+        <div style="text-align: center; margin-top: 0.75rem;">
+          <button type="button" id="btn-switch-to-setup" class="auth-switch-link">
+            ⚙️ Prima volta o vuoi riconfigurare l'Authenticator? Clicca qui
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- 2FA First-Time Setup Card -->
+    <div class="auth-card" id="auth-setup-card" style="display: none; max-width: 500px;">
+      <div class="auth-header">
+        <div class="auth-icon-shield setup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </div>
+        <h2>Configura Accesso 2FA</h2>
+        <p class="auth-subtitle">Proteggi la tua collezione con Password e Google/Microsoft Authenticator</p>
+      </div>
+
+      <form id="auth-setup-form" class="auth-form-body">
+        <div class="auth-form-group">
+          <label for="setup-input-password">1. Scegli la tua Master Password</label>
+          <input type="password" id="setup-input-password" placeholder="Minimo 4 caratteri" required minlength="4">
+        </div>
+
+        <div class="auth-qr-section">
+          <label>2. Scansiona il QR Code con l'App Authenticator</label>
+          <div class="auth-qr-frame">
+            <img id="auth-qr-image" src="" alt="QR Code 2FA" width="170" height="170">
+          </div>
+          <div class="auth-manual-key-box">
+            <span class="amk-label">Oppure inserisci la chiave manuale:</span>
+            <code id="auth-manual-secret">---</code>
+            <button type="button" class="btn-copy-secret" id="btn-copy-secret" title="Copia chiave segreta">Copia</button>
+          </div>
+        </div>
+
+        <div class="auth-form-group">
+          <label for="setup-input-otp">3. Inserisci il codice a 6 cifre per confermare</label>
+          <input type="text" id="setup-input-otp" class="auth-otp-input" placeholder="000 000" maxlength="7" pattern="[0-9 ]*" inputmode="numeric" required>
+        </div>
+
+        <div id="setup-error-msg" class="auth-error-alert" style="display: none;"></div>
+
+        <button type="submit" class="btn btn-primary btn-auth-submit" id="btn-submit-setup">
+          <span>Attiva Protezione 2FA</span>
+        </button>
+
+        <div style="text-align: center; margin-top: 0.75rem;">
+          <button type="button" id="btn-switch-to-login" class="auth-switch-link">
+            🔑 Hai già associato l'app Authenticator? Torna al Login
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="cards-data.js?v=2.5"></script>
+  <script src="app.js?v=2.5"></script>
+</body>
+</html>
+

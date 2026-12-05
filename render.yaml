@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: cardvault-tcg
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 20.0.0
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: CARDTRADER_TOKEN
+        sync: false
+      - key: JUSTTCG_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

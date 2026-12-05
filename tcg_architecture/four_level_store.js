@@ -1,0 +1,1022 @@
+/**
+ * SEZIONE 3 & SEZIONE 5 — MODELLO DATI A 4 LIVELLI + RICONCILIAZIONE MARKETPLACE + TRACKER ESPANSIONI
+ * Gerarchia:
+ *   1. CardConcept       (carta astratta di gioco: testo, stats, legalità)
+ *   2. ExpansionSlot     (slot numerato nel set: set_id, collector_number, is_secret)
+ *   3. CardVariant       (esemplare fisico: slot_id, rarity, finish, edition + externalIds marketplace)
+ *   4. UserInventory     (possesso reale: variant_id, language, quantity, roi_signature)
+ *   + UserExpansionProgress (tabella materializzata aggiornata in modo incrementale)
+ */
+
+const https = require('https');
+const { registry } = require('./contracts_and_registry');
+const { normalizeConceptKey, normalizePasscode } = require('./meta_synergy_engine');
+const dbClient = require('../db/client');
+
+const PRICE_TTL_MS = 12 * 60 * 60 * 1000; // 12h TTL cache per riconciliazione asincrona prezzi
+
+function slugify(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'unknown';
+}
+
+function inferFinishFromRarity(rarity) {
+  const r = String(rarity || '').toLowerCase();
+  if (r.includes('quarter century')) return 'Quarter Century Foil';
+  if (r.includes('starlight')) return 'Starlight Prismatic';
+  if (r.includes('ghost')) return '3D Ghost Holo';
+  if (r.includes('ultimate')) return 'Embossed Ultimate Foil';
+  if (r.includes('collector')) return 'Etched Collector Foil';
+  if (r.includes('secret')) return 'Diagonal Secret Foil';
+  if (r.includes('ultra') || r.includes('super') || r.includes('holo') || r.includes('foil') || r.includes('gold')) {
+    return 'Foil';
+  }
+  return 'Non-Foil';
+}
+
+function fetchHttpsJson(url) {
+  return new Promise((resolve) => {
+    const req = https.get(
+      url,
+      { headers: { 'User-Agent': 'CardVault-4Level-Core/2.0', Accept: 'application/json' } },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              resolve(JSON.parse(body));
+            } catch (e) {
+              resolve(null);
+            }
+          } else {
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on('error', () => resolve(null));
+    req.setTimeout(10000, () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+class FourLevelCatalogStore {
+  constructor(rootDir) {
+    this.rootDir = rootDir;
+    this.data = {
+      version: 2,
+      legacySyncedAtMs: 0,
+      legacyLastUpdated: '',
+      legacyLastUpdatedIso: '',
+      concepts: {},          // conceptId -> CardConcept
+      sets: {},              // setId -> { setId, gameId, setCode, setName, hydratedFull: bool }
+      expansionSlots: {},    // slotId -> ExpansionSlot
+      variants: {},          // variantId -> CardVariant (includes externalIds & priceCache)
+      inventory: {},         // inventoryId -> UserInventory
+      expansionProgress: {}  // setId -> UserExpansionProgress (materialized summary)
+    };
+    this.loaded = false;
+    this._dirty = this._createEmptyDirty();
+    this._savePromise = Promise.resolve();
+  }
+
+  _createEmptyDirty() {
+    return {
+      concepts: new Set(),
+      sets: new Set(),
+      expansionSlots: new Set(),
+      variants: new Set(),
+      inventory: new Set(),
+      deletedInventory: new Set(),
+      expansionProgress: new Set(),
+      meta: false
+    };
+  }
+
+  async markLegacySynced(sourceMtimeMs = 0, lastUpdated = '', lastUpdatedIso = '') {
+    this.data.legacySyncedAtMs = sourceMtimeMs || Date.now();
+    if (lastUpdated) this.data.legacyLastUpdated = String(lastUpdated);
+    if (lastUpdatedIso) this.data.legacyLastUpdatedIso = String(lastUpdatedIso);
+    this._dirty.meta = true;
+    await this.save();
+  }
+
+  async syncFromLegacyPortfolio(legacyPortfolio, sourceMtimeMs = 0) {
+    const legacyCards = Array.isArray(legacyPortfolio?.cards) ? legacyPortfolio.cards : [];
+    const existingInventory = this.data.inventory || {};
+    const nextInventory = {};
+    const touchedSets = new Set(Object.keys(this.data.sets || {}));
+
+    for (const c of legacyCards) {
+      const { variant } = this.upsertCatalogChain(c);
+      const lang = c.language || 'Italiano (ITA)';
+      const invId = `${variant.variantId}__${slugify(lang)}`;
+      const qty = Math.max(0, Number(c.quantity) || 1);
+      if (qty <= 0) continue;
+
+      const prev = existingInventory[invId];
+      if (nextInventory[invId]) {
+        nextInventory[invId].quantity += qty;
+      } else {
+        nextInventory[invId] = {
+          inventoryId: invId,
+          gameId: variant.gameId,
+          setId: variant.setId,
+          slotId: variant.slotId,
+          conceptId: variant.conceptId,
+          variantId: variant.variantId,
+          language: lang,
+          quantity: qty,
+          roiSignature: prev?.roiSignature || null,
+          updatedAt: c.updatedAt || prev?.updatedAt || new Date().toISOString()
+        };
+      }
+      this._dirty.inventory.add(invId);
+      this._dirty.deletedInventory.delete(invId);
+      touchedSets.add(variant.setId);
+    }
+
+    for (const oldInvId of Object.keys(existingInventory)) {
+      if (!nextInventory[oldInvId]) {
+        this._dirty.deletedInventory.add(oldInvId);
+        this._dirty.inventory.delete(oldInvId);
+      }
+    }
+
+    this.data.inventory = nextInventory;
+    for (const setId of touchedSets) {
+      if (this.data.sets[setId]) {
+        this.recomputeSetProgress(setId);
+        this._dirty.expansionProgress.add(setId);
+      }
+    }
+
+    this.data.legacySyncedAtMs = sourceMtimeMs || Date.now();
+    this.data.legacyLastUpdated = String(legacyPortfolio?.lastUpdated || '');
+    this.data.legacyLastUpdatedIso = String(legacyPortfolio?.lastUpdatedIso || '');
+    this._dirty.meta = true;
+    await this.save();
+  }
+
+  async ensureLoaded(legacyPortfolioGetter) {
+    if (!this.loaded) {
+      this.loaded = true;
+      try {
+        const fromDb = await dbClient.loadFourLevelStore();
+        if (fromDb) {
+          this.data = {
+            version: 2,
+            legacySyncedAtMs: 0,
+            legacyLastUpdated: '',
+            legacyLastUpdatedIso: '',
+            ...fromDb
+          };
+        } else if (legacyPortfolioGetter) {
+          const legacy = legacyPortfolioGetter();
+          await this.syncFromLegacyPortfolio(legacy);
+          return;
+        }
+      } catch (e) {
+        console.error('[FourLevelCatalogStore] Errore caricamento da Turso:', e.message);
+      }
+    }
+
+    // Riallinea lo store a 4 livelli se il portfolio in memoria ha un timestamp più recente
+    if (legacyPortfolioGetter) {
+      const legacy = legacyPortfolioGetter();
+      const legacyIso = String(legacy?.lastUpdatedIso || '');
+      const legacyStr = String(legacy?.lastUpdated || '');
+      const isoChanged = legacyIso && legacyIso !== this.data.legacyLastUpdatedIso;
+      const strChanged = !legacyIso && legacyStr && legacyStr !== this.data.legacyLastUpdated;
+      if (isoChanged || strChanged) {
+        await this.syncFromLegacyPortfolio(legacy);
+      }
+    }
+  }
+
+  save() {
+    const snapshot = this._dirty;
+    this._dirty = this._createEmptyDirty();
+
+    const hasChanges =
+      snapshot.meta ||
+      snapshot.concepts.size > 0 ||
+      snapshot.sets.size > 0 ||
+      snapshot.expansionSlots.size > 0 ||
+      snapshot.variants.size > 0 ||
+      snapshot.inventory.size > 0 ||
+      snapshot.deletedInventory.size > 0 ||
+      snapshot.expansionProgress.size > 0;
+
+    if (!hasChanges) {
+      return this._savePromise;
+    }
+
+    this._savePromise = this._savePromise
+      .then(() => dbClient.saveFourLevelDelta(this.data, snapshot))
+      .catch((e) => {
+        console.error('[FourLevelCatalogStore] Errore salvataggio su Turso:', e.message);
+      });
+
+    return this._savePromise;
+  }
+
+  flushSave() {
+    return this._savePromise;
+  }
+
+  /**
+   * Upserts Levels 1, 2, and 3 (Concept -> ExpansionSlot -> CardVariant)
+   */
+  upsertCatalogChain(raw) {
+    const gameId = raw.game || raw.gameId || 'yugioh';
+    const mod = registry.getModule(gameId);
+    const parsedCode = mod.expansionPolicy.parseSetCode(raw.code || raw.printedCode || '');
+
+    const canonicalName = raw.englishName || raw.canonicalName || raw.name || 'Unknown Card';
+    const normalizedPasscode = normalizePasscode(raw.passcode || raw.ygoId || '');
+
+    // Risolvi eventuale CardConcept esistente tramite passcode canonico (aggrega ristampe/lingue senza duplicati)
+    let conceptId = `${gameId}__${slugify(canonicalName)}`;
+    if (normalizedPasscode) {
+      const matchedByPasscode = Object.values(this.data.concepts).find(
+        (c) => c.gameId === gameId && normalizePasscode(c.passcode) === normalizedPasscode
+      );
+      if (matchedByPasscode) {
+        conceptId = matchedByPasscode.conceptId;
+      }
+    }
+
+    // 1. CardConcept
+    const existingConcept = this.data.concepts[conceptId] || {};
+    const resolvedCanonicalName =
+      raw.englishName || raw.canonicalName || existingConcept.canonicalName || raw.name || 'Unknown Card';
+    const langIso = parsedCode.languageIso || raw.languageIso || (raw.language && /en/i.test(raw.language) ? 'en' : 'it');
+    const localizedNames = {
+      ...(existingConcept.localizedNames || {}),
+      ...(raw.name ? { [langIso]: raw.name } : {}),
+      ...(resolvedCanonicalName ? { en: resolvedCanonicalName } : {})
+    };
+
+    this.data.concepts[conceptId] = {
+      conceptId,
+      gameId,
+      canonicalName: resolvedCanonicalName,
+      localizedNames,
+      cardType: raw.cardType || existingConcept.cardType || '',
+      attribute: raw.attribute || existingConcept.attribute || '',
+      level: raw.level !== undefined ? raw.level : existingConcept.level,
+      atk: raw.atk !== undefined ? raw.atk : existingConcept.atk,
+      def: raw.def !== undefined ? raw.def : existingConcept.def,
+      archetype: raw.archetype || existingConcept.archetype || '',
+      passcode: normalizedPasscode || normalizePasscode(existingConcept.passcode || ''),
+      hp: raw.hp !== undefined ? Number(raw.hp) : existingConcept.hp,
+      oracleText: raw.desc || raw.oracleText || existingConcept.oracleText || '',
+      imageUrl: raw.imageUrl || existingConcept.imageUrl || '',
+      imageUrlLarge: raw.imageUrlLarge || existingConcept.imageUrlLarge || raw.imageUrl || '',
+      legality: existingConcept.legality || 'Unlimited'
+    };
+
+    // Set Metadata (con printedTotal per la query Livello 2 su Frazione X/Y!)
+    const setCode = (raw.expansionCode || parsedCode.setCode || 'MISC').toUpperCase();
+    const setId = `${gameId}__${slugify(setCode)}`;
+    const existingSet = this.data.sets[setId] || {};
+    this.data.sets[setId] = {
+      setId,
+      gameId,
+      setCode,
+      setName: raw.expansion || existingSet.setName || setCode,
+      printedTotal: raw.printedTotal ? Number(raw.printedTotal) : existingSet.printedTotal || null,
+      iconUrl: raw.setIconUrl || existingSet.iconUrl || '',
+      hydratedFull: Boolean(existingSet.hydratedFull)
+    };
+
+    // 2. ExpansionSlot
+    const collectorNumber = String(raw.collectorNumber || parsedCode.collectorNumber || '001').toUpperCase();
+    const slotId = `${setId}__slot_${slugify(collectorNumber)}`;
+    const existingSlot = this.data.expansionSlots[slotId] || {};
+    const isSecret = mod.expansionPolicy.isSecretSlot({
+      rarity: raw.rarity,
+      collectorNumber,
+      isSecret: existingSlot.isSecret
+    });
+
+    const numOrder = parseInt(collectorNumber.replace(/\D/g, ''), 10) || 999;
+    const candidatePrice = Number(raw.cmMin || raw.ctMin || raw.cmTrend || raw.ctTrend || 0);
+
+    this.data.expansionSlots[slotId] = {
+      slotId,
+      gameId,
+      setId,
+      setCode,
+      setName: this.data.sets[setId].setName,
+      collectorNumber,
+      slotOrder: numOrder,
+      conceptId,
+      isSecret,
+      minSlotPriceEur:
+        existingSlot.minSlotPriceEur > 0 && candidatePrice > 0
+          ? Math.min(existingSlot.minSlotPriceEur, candidatePrice)
+          : candidatePrice || existingSlot.minSlotPriceEur || 0
+    };
+
+    // 3. CardVariant (with Marketplace Reconciliation Table & TTL Price Cache)
+    const rarity = raw.rarity || 'Rare';
+    const edition = raw.edition || '1st Edition';
+    const finish = raw.finish || inferFinishFromRarity(rarity);
+    const variantId = `${slotId}__${slugify(rarity)}__${slugify(edition)}`;
+    const existingVar = this.data.variants[variantId] || {};
+
+    const cmTrend = Number(raw.cmTrend ?? existingVar.priceCache?.cmTrend ?? 0);
+    const cmMin = Number(raw.cmMin ?? existingVar.priceCache?.cmMin ?? 0);
+    const ctTrend = Number(raw.ctTrend ?? existingVar.priceCache?.ctTrend ?? 0);
+    const ctMin = Number(raw.ctMin ?? existingVar.priceCache?.ctMin ?? 0);
+    const ebTrend = Number(raw.ebTrend ?? existingVar.priceCache?.ebTrend ?? 0);
+
+    this.data.variants[variantId] = {
+      variantId,
+      gameId,
+      setId,
+      slotId,
+      conceptId,
+      printedCode: raw.code || `${setCode}-${collectorNumber}`,
+      rarity,
+      finish,
+      edition,
+      visualHint: mod.describeVariantVisualCues({ rarity, finish, edition }),
+      // Tabella di Riconciliazione ID Esterni Marketplace (Sezione 3)
+      externalIds: {
+        ...(existingVar.externalIds || {}),
+        ...(raw.blueprintId ? { cardtraderBlueprintId: raw.blueprintId } : {}),
+        ...(raw.cardTraderUrl ? { cardtraderUrl: raw.cardTraderUrl } : {}),
+        ...(raw.ygoprodeckUrl ? { ygoprodeckUrl: raw.ygoprodeckUrl } : {}),
+        cardmarketSearchKey: `${setCode}-${collectorNumber}`
+      },
+      priceCache: {
+        cmMin,
+        cmTrend,
+        ctMin,
+        ctTrend,
+        ebTrend,
+        marketAvgEur:
+          [cmTrend, ctTrend, ebTrend].filter((p) => p > 0).reduce((a, b, _, arr) => a + b / arr.length, 0) || 0,
+        updatedAt: new Date().toISOString(),
+        ttlExpiresAt: Date.now() + PRICE_TTL_MS
+      }
+    };
+
+    this._dirty.concepts.add(conceptId);
+    this._dirty.sets.add(setId);
+    this._dirty.expansionSlots.add(slotId);
+    this._dirty.variants.add(variantId);
+
+    return {
+      concept: this.data.concepts[conceptId],
+      slot: this.data.expansionSlots[slotId],
+      variant: this.data.variants[variantId],
+      set: this.data.sets[setId],
+      parsedCode
+    };
+  }
+
+  /**
+   * 4. UserInventory upsert/increment + Incremental Materialized UserExpansionProgress update!
+   * Returns exact before/after expansion progress so the scanner can show:
+   * "Nuova per Espansione X: 74% -> 75%" (or "+1 copia -> x2")!
+   */
+  addOrUpdateInventory({ variantId, language = 'Italiano (ITA)', deltaQty = 1, roiSignature = null }) {
+    const variant = this.data.variants[variantId];
+    if (!variant) throw new Error(`Variante non trovata: ${variantId}`);
+
+    const setBefore = this.recomputeSetProgress(variant.setId);
+    const prevPct = setBefore ? setBefore.fullSet.pct : 0;
+
+    const invId = `${variantId}__${slugify(language)}`;
+    const existing = this.data.inventory[invId];
+    const prevSlotOwned = this.isSlotOwned(variant.slotId);
+
+    const nextQty = Math.max(0, (existing ? existing.quantity : 0) + deltaQty);
+    if (nextQty === 0) {
+      delete this.data.inventory[invId];
+      this._dirty.deletedInventory.add(invId);
+      this._dirty.inventory.delete(invId);
+    } else {
+      // Keep running average of confirmed ROI signatures for Banda B disambiguation
+      let mergedRoi = existing?.roiSignature || null;
+      if (Array.isArray(roiSignature) && roiSignature.length > 0) {
+        if (Array.isArray(mergedRoi) && mergedRoi.length === roiSignature.length) {
+          mergedRoi = mergedRoi.map((v, i) => Number(((v * 0.6) + (roiSignature[i] * 0.4)).toFixed(4)));
+        } else {
+          mergedRoi = roiSignature;
+        }
+      }
+
+      this.data.inventory[invId] = {
+        inventoryId: invId,
+        gameId: variant.gameId,
+        setId: variant.setId,
+        slotId: variant.slotId,
+        conceptId: variant.conceptId,
+        variantId,
+        language,
+        quantity: nextQty,
+        roiSignature: mergedRoi,
+        updatedAt: new Date().toISOString()
+      };
+      this._dirty.inventory.add(invId);
+      this._dirty.deletedInventory.delete(invId);
+    }
+
+    const setAfter = this.recomputeSetProgress(variant.setId);
+    this._dirty.expansionProgress.add(variant.setId);
+    const nextPct = setAfter ? setAfter.fullSet.pct : 0;
+    const setObj = this.data.sets[variant.setId];
+    const isNewSlotForSet = !prevSlotOwned && nextQty > 0;
+
+    this.save();
+
+    return {
+      inventoryItem: this.data.inventory[invId] || null,
+      isNewSlotForSet,
+      expansionDeltaBadge: isNewSlotForSet
+        ? `Nuova per ${setObj?.setName || variant.setId}: ${prevPct}% → ${nextPct}%`
+        : `${setObj?.setName || ''}: x${nextQty} copie in inventario (${nextPct}% set)`,
+      setProgress: setAfter
+    };
+  }
+
+  isSlotOwned(slotId) {
+    return Object.values(this.data.inventory).some(
+      (inv) => inv.slotId === slotId && inv.quantity > 0
+    );
+  }
+
+  importLegacyPortfolioCards(legacyCards) {
+    for (const c of legacyCards || []) {
+      const { variant } = this.upsertCatalogChain(c);
+      const invId = `${variant.variantId}__${slugify(c.language || 'Italiano (ITA)')}`;
+      if (!this.data.inventory[invId]) {
+        this.data.inventory[invId] = {
+          inventoryId: invId,
+          gameId: variant.gameId,
+          setId: variant.setId,
+          slotId: variant.slotId,
+          conceptId: variant.conceptId,
+          variantId: variant.variantId,
+          language: c.language || 'Italiano (ITA)',
+          quantity: Number(c.quantity) || 1,
+          roiSignature: null,
+          updatedAt: c.updatedAt || new Date().toISOString()
+        };
+      }
+    }
+    for (const setId of Object.keys(this.data.sets)) {
+      this.recomputeSetProgress(setId);
+    }
+  }
+
+  /**
+   * Aggregazione Incrementale UserExpansionProgress (Base Set, Full Set, Master Set, Playset + Costo Residuo)
+   */
+  recomputeSetProgress(setId, languageFilter = null) {
+    const setMeta = this.data.sets[setId];
+    if (!setMeta) return null;
+
+    const mod = registry.getModule(setMeta.gameId);
+    const playsetLimit = mod.expansionPolicy.playsetLimit || 3;
+
+    const slots = Object.values(this.data.expansionSlots)
+      .filter((s) => s.setId === setId)
+      .sort((a, b) => a.slotOrder - b.slotOrder);
+    const variants = Object.values(this.data.variants).filter((v) => v.setId === setId);
+    const invItems = Object.values(this.data.inventory).filter(
+      (inv) =>
+        inv.setId === setId &&
+        inv.quantity > 0 &&
+        (!languageFilter || inv.language === languageFilter)
+    );
+
+    const qtyBySlot = new Map();
+    const qtyByVariant = new Map();
+    for (const inv of invItems) {
+      qtyBySlot.set(inv.slotId, (qtyBySlot.get(inv.slotId) || 0) + inv.quantity);
+      qtyByVariant.set(inv.variantId, (qtyByVariant.get(inv.variantId) || 0) + inv.quantity);
+    }
+
+    const baseSlots = slots.filter((s) => !s.isSecret);
+    const ownedBaseSlots = baseSlots.filter((s) => (qtyBySlot.get(s.slotId) || 0) >= 1);
+    const missingBaseCost = baseSlots
+      .filter((s) => !qtyBySlot.has(s.slotId))
+      .reduce((acc, s) => acc + (Number(s.minSlotPriceEur) || 0), 0);
+
+    const ownedFullSlots = slots.filter((s) => (qtyBySlot.get(s.slotId) || 0) >= 1);
+    const missingFullCost = slots
+      .filter((s) => !qtyBySlot.has(s.slotId))
+      .reduce((acc, s) => acc + (Number(s.minSlotPriceEur) || 0), 0);
+
+    const ownedVariants = variants.filter((v) => (qtyByVariant.get(v.variantId) || 0) >= 1);
+    const missingMasterCost = variants
+      .filter((v) => !qtyByVariant.has(v.variantId))
+      .reduce((acc, v) => acc + (Number(v.priceCache?.marketAvgEur || v.priceCache?.cmTrend) || 0), 0);
+
+    const playsetCompletedSlots = slots.filter(
+      (s) => (qtyBySlot.get(s.slotId) || 0) >= playsetLimit
+    );
+
+    const pct = (n, d) => (d > 0 ? Math.round((n / d) * 100) : 0);
+
+    const summary = {
+      setId,
+      gameId: setMeta.gameId,
+      setCode: setMeta.setCode,
+      setName: setMeta.setName,
+      hydratedFull: Boolean(setMeta.hydratedFull),
+      playsetLimit,
+      baseSet: {
+        owned: ownedBaseSlots.length,
+        total: baseSlots.length,
+        pct: pct(ownedBaseSlots.length, baseSlots.length),
+        missingCostEur: Number(missingBaseCost.toFixed(2))
+      },
+      fullSet: {
+        owned: ownedFullSlots.length,
+        total: slots.length,
+        pct: pct(ownedFullSlots.length, slots.length),
+        missingCostEur: Number(missingFullCost.toFixed(2))
+      },
+      masterSet: {
+        owned: ownedVariants.length,
+        total: variants.length,
+        pct: pct(ownedVariants.length, variants.length),
+        missingCostEur: Number(missingMasterCost.toFixed(2))
+      },
+      playset: {
+        owned: playsetCompletedSlots.length,
+        total: slots.length,
+        pct: pct(playsetCompletedSlots.length, slots.length)
+      },
+      updatedAt: new Date().toISOString()
+    };
+
+    this.data.expansionProgress[setId] = summary;
+    return summary;
+  }
+
+  /**
+   * Scarica l'intera lista slot e varianti reali di un'espansione Yu-Gi-Oh! da YGOPRODeck
+   * così la Binder View 3x3 e la disambiguazione Banda A/B/C conoscono TUTTI gli slot e tutte le rarità del set!
+   */
+  async hydrateYugiohExpansionSlots(setId) {
+    const setMeta = this.data.sets[setId];
+    if (!setMeta || setMeta.gameId !== 'yugioh' || setMeta.hydratedFull) return setMeta;
+    if (!setMeta.setName || setMeta.setName.length < 3) return setMeta;
+
+    const apiData = await fetchHttpsJson(
+      `https://db.ygoprodeck.com/api/v7/cardinfo.php?cardset=${encodeURIComponent(setMeta.setName)}`
+    );
+    if (!apiData || !Array.isArray(apiData.data)) return setMeta;
+
+    for (const c of apiData.data) {
+      const imgSmall = c.card_images?.[0]?.image_url_small || '';
+      const imgLarge = c.card_images?.[0]?.image_url || '';
+      const matchingSets = (c.card_sets || []).filter(
+        (cs) => cs.set_name && cs.set_name.toLowerCase() === setMeta.setName.toLowerCase()
+      );
+
+      for (const cs of matchingSets) {
+        const setPrice = Number(cs.set_price) || Number(c.card_prices?.[0]?.cardmarket_price) || 0.50;
+        const eurEst = Number((setPrice * 0.92).toFixed(2));
+        this.upsertCatalogChain({
+          game: 'yugioh',
+          name: c.name,
+          englishName: c.name,
+          passcode: c.id ? String(c.id) : '',
+          expansion: cs.set_name,
+          expansionCode: setMeta.setCode,
+          code: cs.set_code,
+          rarity: cs.set_rarity || 'Common',
+          edition: '1st Edition',
+          cardType: c.type,
+          attribute: c.attribute,
+          level: c.level,
+          atk: c.atk,
+          def: c.def,
+          archetype: c.archetype,
+          desc: c.desc,
+          imageUrl: imgSmall,
+          imageUrlLarge: imgLarge,
+          cmMin: eurEst,
+          cmTrend: eurEst
+        });
+      }
+    }
+
+    this.data.sets[setId].hydratedFull = true;
+    this._dirty.sets.add(setId);
+    this.recomputeSetProgress(setId);
+    this._dirty.expansionProgress.add(setId);
+    await this.save();
+    return this.data.sets[setId];
+  }
+
+  /**
+   * Restituisce i dati completi per la Binder View (3x3 o 4x3) e la Want List esportabile
+   */
+  getBinderView(setId) {
+    const progress = this.recomputeSetProgress(setId);
+    if (!progress) return null;
+
+    const slots = Object.values(this.data.expansionSlots)
+      .filter((s) => s.setId === setId)
+      .sort((a, b) => a.slotOrder - b.slotOrder);
+
+    const invBySlot = new Map();
+    for (const inv of Object.values(this.data.inventory)) {
+      if (inv.setId === setId && inv.quantity > 0) {
+        const list = invBySlot.get(inv.slotId) || [];
+        list.push(inv);
+        invBySlot.set(inv.slotId, list);
+      }
+    }
+
+    const binderSlots = slots.map((slot) => {
+      const concept = this.data.concepts[slot.conceptId] || {};
+      const slotVariants = Object.values(this.data.variants).filter((v) => v.slotId === slot.slotId);
+      const ownedList = invBySlot.get(slot.slotId) || [];
+      const totalQty = ownedList.reduce((s, i) => s + i.quantity, 0);
+
+      return {
+        slotId: slot.slotId,
+        collectorNumber: slot.collectorNumber,
+        isSecret: slot.isSecret,
+        owned: totalQty > 0,
+        quantity: totalQty,
+        minPriceEur: slot.minSlotPriceEur,
+        canonicalName: concept.canonicalName,
+        localizedName: concept.localizedNames?.it || concept.canonicalName,
+        imageUrl: concept.imageUrl || concept.imageUrlLarge || '',
+        variantsCount: slotVariants.length,
+        ownedVariantsCount: new Set(ownedList.map((i) => i.variantId)).size,
+        rarities: slotVariants.map((v) => v.rarity)
+      };
+    });
+
+    const missingWantListText = binderSlots
+      .filter((s) => !s.owned)
+      .map((s) => `1x ${s.canonicalName} (${progress.setCode}-${s.collectorNumber}) [~€${Number(s.minPriceEur || 0).toFixed(2)}]`)
+      .join('\n');
+
+    return {
+      progress,
+      slots: binderSlots,
+      missingWantListText
+    };
+  }
+
+  /**
+   * Confronto ROI (Sezione 2 - Banda B):
+   * Confronta il vettore cromatico/luminanza estratto sulle sole micro-zone discriminanti (IRoiProfile)
+   * con le varianti dello stesso slot già archiviate e confermate dall'utente!
+   */
+  findRoiMatchedVariant(slotId, incomingRoiSignature, gameId = 'yugioh') {
+    if (!Array.isArray(incomingRoiSignature) || incomingRoiSignature.length === 0) return null;
+    const mod = registry.getModule(gameId);
+    const threshold = mod.roiProfile?.matchThreshold || 0.82;
+
+    const archivedInv = Object.values(this.data.inventory).filter(
+      (inv) =>
+        inv.slotId === slotId &&
+        inv.quantity > 0 &&
+        Array.isArray(inv.roiSignature) &&
+        inv.roiSignature.length === incomingRoiSignature.length
+    );
+
+    let bestMatch = null;
+    let bestScore = 0;
+
+    for (const inv of archivedInv) {
+      // Normalized Manhattan similarity in [0..1]
+      let diffSum = 0;
+      for (let i = 0; i < incomingRoiSignature.length; i++) {
+        diffSum += Math.abs(incomingRoiSignature[i] - inv.roiSignature[i]);
+      }
+      const meanDiff = diffSum / incomingRoiSignature.length;
+      const similarity = Math.max(0, 1 - meanDiff);
+      if (similarity >= threshold && similarity > bestScore) {
+        bestScore = similarity;
+        bestMatch = {
+          variantId: inv.variantId,
+          language: inv.language,
+          similarity: Number(similarity.toFixed(3))
+        };
+      }
+    }
+
+    return bestMatch;
+  }
+
+  /**
+   * Restituisce l'inventario arricchito per il compartimento attivo (Zero silos ciechi, isolamento logico per gameId)
+   */
+  getEnrichedInventory(gameId = null) {
+    const items = Object.values(this.data.inventory).filter(
+      (inv) => inv.quantity > 0 && (!gameId || inv.gameId === gameId)
+    );
+
+    return items
+      .map((inv) => {
+        const variant = this.data.variants[inv.variantId] || {};
+        const slot = this.data.expansionSlots[inv.slotId] || {};
+        const concept = this.data.concepts[inv.conceptId] || {};
+        return {
+          ...inv,
+          name: concept.localizedNames?.it || concept.canonicalName || 'Carta',
+          englishName: concept.canonicalName || '',
+          cardType: concept.cardType || '',
+          attribute: concept.attribute || '',
+          level: concept.level,
+          atk: concept.atk,
+          def: concept.def,
+          archetype: concept.archetype || '',
+          oracleText: concept.oracleText || '',
+          imageUrl: concept.imageUrl || '',
+          imageUrlLarge: concept.imageUrlLarge || concept.imageUrl || '',
+          setCode: slot.setCode || '',
+          expansion: slot.setName || '',
+          collectorNumber: slot.collectorNumber || '',
+          code: variant.printedCode || '',
+          rarity: variant.rarity || '',
+          finish: variant.finish || '',
+          edition: variant.edition || '',
+          visualHint: variant.visualHint || '',
+          externalIds: variant.externalIds || {},
+          prices: variant.priceCache || {}
+        };
+      })
+      .sort((a, b) => (b.prices?.marketAvgEur || 0) - (a.prices?.marketAvgEur || 0));
+  }
+
+  /**
+   * Ricerca Avanzata per criteri stile Scryfall sul compartimento attivo (Sezione 4)
+   */
+  searchConceptsAdvanced({ gameId = 'yugioh', query = '', attribute = '', cardCategory = '', ownedOnly = false }) {
+    const q = String(query || '').trim().toLowerCase();
+    const ownedConcepts = new Set(
+      Object.values(this.data.inventory)
+        .filter((i) => i.gameId === gameId && i.quantity > 0)
+        .map((i) => i.conceptId)
+    );
+
+    return Object.values(this.data.concepts)
+      .filter((c) => {
+        if (c.gameId !== gameId) return false;
+        if (ownedOnly && !ownedConcepts.has(c.conceptId)) return false;
+        if (attribute && String(c.attribute || '').toUpperCase() !== attribute.toUpperCase()) return false;
+        if (cardCategory && !String(c.cardType || '').toLowerCase().includes(cardCategory.toLowerCase())) {
+          return false;
+        }
+        if (!q) return true;
+        const itName = c.localizedNames?.it || '';
+        return (
+          c.canonicalName.toLowerCase().includes(q) ||
+          itName.toLowerCase().includes(q) ||
+          String(c.oracleText || '').toLowerCase().includes(q) ||
+          String(c.archetype || '').toLowerCase().includes(q)
+        );
+      })
+      .map((c) => {
+        const cVariants = Object.values(this.data.variants).filter((v) => v.conceptId === c.conceptId);
+        const minMarketPrice = cVariants.reduce((minP, v) => {
+          const p = Number(v.priceCache?.cmTrend || v.priceCache?.ctTrend || 0);
+          return p > 0 && (minP === 0 || p < minP) ? p : minP;
+        }, 0);
+        const totalOwnedQty = Object.values(this.data.inventory)
+          .filter((i) => i.conceptId === c.conceptId)
+          .reduce((s, i) => s + i.quantity, 0);
+
+        return {
+          ...c,
+          ownedQuantity: totalOwnedQty,
+          variantsCount: cVariants.length,
+          lowestPriceEur: minMarketPrice
+        };
+      });
+  }
+
+  /**
+   * Mappe aggregate per Gap Analysis (Collezione -> Mazzo)
+   * Indicizza il possesso e il prezzo minimo per `conceptId` canonico ed espone
+   * gli indici deterministici `{ byPasscode, byNormalizedCanonical, byNormalizedAlias }`.
+   */
+  getConceptMapsForGapAnalysis(gameId = 'yugioh') {
+    const ownedByConceptId = new Map();
+    const lowestPriceByConceptId = new Map();
+    const byPasscode = new Map();
+    const byNormalizedCanonical = new Map();
+    const byNormalizedAlias = new Map();
+
+    // Retrocompatibilità: mappe indicizzate per canonicalKey
+    const ownedConceptQtyMap = new Map();
+    const lowestPriceMap = new Map();
+
+    // 1. Indice di risoluzione deterministico costruito dai CardConcept del compartimento
+    for (const concept of Object.values(this.data.concepts)) {
+      if (concept.gameId !== gameId) continue;
+      const cid = concept.conceptId;
+
+      const pc = normalizePasscode(concept.passcode);
+      if (pc && !byPasscode.has(pc)) {
+        byPasscode.set(pc, cid);
+      }
+
+      const cKey = normalizeConceptKey(concept.canonicalName);
+      if (cKey && !byNormalizedCanonical.has(cKey)) {
+        byNormalizedCanonical.set(cKey, cid);
+      }
+
+      for (const alias of Object.values(concept.localizedNames || {})) {
+        const aKey = normalizeConceptKey(alias);
+        if (aKey && !byNormalizedAlias.has(aKey)) {
+          byNormalizedAlias.set(aKey, cid);
+        }
+      }
+    }
+
+    // 2. Aggregazione quantità possedute per conceptId (tutte le varianti/rarità/lingue sommate una sola volta)
+    for (const inv of Object.values(this.data.inventory)) {
+      if (inv.gameId !== gameId || inv.quantity <= 0) continue;
+      const concept = this.data.concepts[inv.conceptId];
+      if (!concept) continue;
+
+      const cid = concept.conceptId;
+      ownedByConceptId.set(cid, (ownedByConceptId.get(cid) || 0) + inv.quantity);
+
+      const cKey = normalizeConceptKey(concept.canonicalName);
+      if (cKey) {
+        ownedConceptQtyMap.set(cKey, (ownedConceptQtyMap.get(cKey) || 0) + inv.quantity);
+      }
+    }
+
+    // 3. Prezzo minimo di mercato sullo stesso conceptId
+    for (const v of Object.values(this.data.variants)) {
+      if (v.gameId !== gameId) continue;
+      const concept = this.data.concepts[v.conceptId];
+      if (!concept) continue;
+
+      const cid = concept.conceptId;
+      const p = Number(v.priceCache?.cmMin || v.priceCache?.cmTrend || v.priceCache?.ctMin || 0);
+      if (p > 0) {
+        if (!lowestPriceByConceptId.has(cid) || p < lowestPriceByConceptId.get(cid)) {
+          lowestPriceByConceptId.set(cid, p);
+        }
+        const cKey = normalizeConceptKey(concept.canonicalName);
+        if (cKey && (!lowestPriceMap.has(cKey) || p < lowestPriceMap.get(cKey))) {
+          lowestPriceMap.set(cKey, p);
+        }
+      }
+    }
+
+    return {
+      ownedByConceptId,
+      lowestPriceByConceptId,
+      index: {
+        byPasscode,
+        byNormalizedCanonical,
+        byNormalizedAlias
+      },
+      ownedConceptQtyMap,
+      lowestPriceMap
+    };
+  }
+
+  /**
+   * Verifica se una specifica variante è già presente in UserInventory (per pre-selezione rapida in conferma)
+   */
+  isVariantOwned(variantId) {
+    return Object.values(this.data.inventory).some(
+      (inv) => inv.variantId === variantId && inv.quantity > 0
+    );
+  }
+
+  /**
+   * SEZIONE 6 — LOGICA DI QUERY A 3 LIVELLI SUL DATABASE LOCALE:
+   * - Livello 1: game_id + set_code + collector_number (match diretto sullo slot)
+   * - Livello 2: game_id + fuzzy_name + num_x + printed_total_y (frazione X/Y senza codice set)
+   * - Livello 3: game_id + fuzzy_name [+ hp / passcode] (fallback storico o footer illeggibile)
+   */
+  querySlotsThreeLevels({ gameId, setCode, collectorNumber, totalY, ocrName, passcode, hp }) {
+    const cleanNum = (s) => String(s || '').toUpperCase().replace(/^0+(\d)/, '$1').trim();
+    const normName = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+    const targetSet = String(setCode || '').toUpperCase().trim();
+    const targetNum = cleanNum(collectorNumber);
+    const targetTotalY = totalY ? Number(String(totalY).replace(/\D/g, '')) : null;
+    const qName = normName(ocrName);
+
+    const buildSlotEntry = (slot) => {
+      const setObj = this.data.sets[slot.setId] || {};
+      const concept = this.data.concepts[slot.conceptId] || {};
+      const variants = Object.values(this.data.variants)
+        .filter((v) => v.slotId === slot.slotId)
+        .map((v) => ({
+          ...v,
+          ownedInArchive: this.isVariantOwned(v.variantId)
+        }));
+      return {
+        slotId: slot.slotId,
+        setId: slot.setId,
+        setCode: slot.setCode,
+        setName: setObj.setName || slot.setName,
+        printedTotal: setObj.printedTotal || null,
+        iconUrl: setObj.iconUrl || '',
+        collectorNumber: slot.collectorNumber,
+        concept,
+        variants
+      };
+    };
+
+    // LIVELLO 1: Codice Set + Numero Collettore noti
+    if (targetSet && targetNum) {
+      const l1Slots = Object.values(this.data.expansionSlots).filter(
+        (s) =>
+          s.gameId === gameId &&
+          s.setCode.toUpperCase() === targetSet &&
+          cleanNum(s.collectorNumber) === targetNum
+      );
+      if (l1Slots.length > 0) {
+        return { level: 1, slots: l1Slots.map(buildSlotEntry) };
+      }
+    }
+
+    // Helper fuzzy similarity
+    const nameSimilarity = (concept) => {
+      if (passcode && concept.passcode && String(concept.passcode) === String(passcode)) return 1.0;
+      if (!qName) return 0;
+      const candidates = [
+        concept.canonicalName,
+        ...Object.values(concept.localizedNames || {})
+      ].map(normName).filter(Boolean);
+      let best = 0;
+      for (const c of candidates) {
+        if (c === qName) return 1.0;
+        if (c.includes(qName) || qName.includes(c)) {
+          const ratio = Math.min(c.length, qName.length) / Math.max(c.length, qName.length);
+          best = Math.max(best, 0.72 + ratio * 0.25);
+        }
+      }
+      return best;
+    };
+
+    // LIVELLO 2: Nome localizzato + Frazione X/Y (senza codice set)
+    if (targetNum && targetTotalY && qName) {
+      const l2Candidates = [];
+      for (const slot of Object.values(this.data.expansionSlots)) {
+        if (slot.gameId !== gameId) continue;
+        if (cleanNum(slot.collectorNumber) !== targetNum) continue;
+        const setObj = this.data.sets[slot.setId] || {};
+        if (setObj.printedTotal && Number(setObj.printedTotal) !== targetTotalY) continue;
+        const concept = this.data.concepts[slot.conceptId];
+        if (!concept) continue;
+        const sim = nameSimilarity(concept);
+        if (sim >= 0.6) {
+          l2Candidates.push({ sim, slot });
+        }
+      }
+      l2Candidates.sort((a, b) => b.sim - a.sim);
+      if (l2Candidates.length > 0) {
+        return { level: 2, slots: l2Candidates.slice(0, 5).map((x) => buildSlotEntry(x.slot)) };
+      }
+    }
+
+    // LIVELLO 3: Solo Nome (+ filtro Passcode o HP per Pokémon)
+    if (qName || passcode) {
+      const l3Candidates = [];
+      for (const slot of Object.values(this.data.expansionSlots)) {
+        if (slot.gameId !== gameId) continue;
+        const concept = this.data.concepts[slot.conceptId];
+        if (!concept) continue;
+        if (hp && concept.hp && Number(concept.hp) !== Number(hp)) continue;
+        const sim = nameSimilarity(concept);
+        if (sim >= 0.65) {
+          l3Candidates.push({ sim, slot });
+        }
+      }
+      l3Candidates.sort((a, b) => b.sim - a.sim);
+      if (l3Candidates.length > 0) {
+        return { level: 3, slots: l3Candidates.slice(0, 20).map((x) => buildSlotEntry(x.slot)) };
+      }
+    }
+
+    return { level: 0, slots: [] };
+  }
+}
+
+module.exports = {
+  FourLevelCatalogStore,
+  inferFinishFromRarity
+};

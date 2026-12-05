@@ -1,0 +1,2009 @@
+// Local & Cloud Server for CardVault TCG
+// Include Sincronizzazione CSV, CardTrader API v2 e Sicurezza 2FA (Password + TOTP Google/Microsoft Authenticator)
+
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const dbClient = require('./db/client');
+const metaDeckRepository = require('./tcg_architecture/meta_deck_repository');
+const { handleScannerRequest, getLanIpAddresses, hydrateGeminiKeyFromDb } = require('./scanner_routes');
+
+const PORT = process.env.PORT || 3000;
+const ROOT_DIR = __dirname;
+
+const TOKEN_FILE_PATH = path.join(ROOT_DIR, '.cardtrader_token');
+const JUSTTCG_TOKEN_FILE = path.join(ROOT_DIR, '.justtcg_token');
+
+// Credenziali solo da variabili d'ambiente (con fallback a file locali solo in sviluppo locale)
+let CARDTRADER_TOKEN = (process.env.CARDTRADER_TOKEN || '').trim();
+let JUSTTCG_API_KEY = (process.env.JUSTTCG_API_KEY || '').trim();
+
+if (!JUSTTCG_API_KEY && fs.existsSync(JUSTTCG_TOKEN_FILE)) {
+  try {
+    const savedKey = fs.readFileSync(JUSTTCG_TOKEN_FILE, 'utf-8').trim();
+    if (savedKey) JUSTTCG_API_KEY = savedKey;
+  } catch (e) {}
+}
+
+if (!CARDTRADER_TOKEN && fs.existsSync(TOKEN_FILE_PATH)) {
+  try {
+    const saved = fs.readFileSync(TOKEN_FILE_PATH, 'utf-8').trim();
+    if (saved) CARDTRADER_TOKEN = saved;
+  } catch (e) {}
+}
+
+// ==========================================
+// JUSTTCG MONTHLY QUOTA TRACKER (1.000 Req/Mese)
+// ==========================================
+function getCurrentMonthKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function getNextResetDateStr() {
+  const now = new Date();
+  const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  return nextMonth.toLocaleDateString('it-IT', { day: '2-digit', month: 'long', year: 'numeric' });
+}
+
+function getDaysUntilReset() {
+  const now = new Date();
+  const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  const diffTime = nextMonth - now;
+  return Math.max(1, Math.ceil(diffTime / (1000 * 60 * 60 * 24)));
+}
+
+let justTcgUsageCache = {
+  currentMonth: getCurrentMonthKey(),
+  count: 0,
+  monthlyLimit: 1000,
+  warningThreshold: 500,
+  lastReset: new Date().toISOString()
+};
+
+async function hydrateJustTcgUsageFromDb() {
+  const monthKey = getCurrentMonthKey();
+  try {
+    const saved = await dbClient.getKv('justtcg_usage');
+    if (saved && typeof saved === 'object') {
+      if (saved.currentMonth === monthKey) {
+        justTcgUsageCache = { ...justTcgUsageCache, ...saved };
+      } else {
+        justTcgUsageCache = {
+          ...justTcgUsageCache,
+          ...saved,
+          currentMonth: monthKey,
+          count: 0,
+          lastReset: new Date().toISOString()
+        };
+        await saveJustTcgUsage(justTcgUsageCache);
+      }
+    }
+  } catch (e) {
+    console.error('[JustTCG Usage] Errore caricamento da Turso:', e.message);
+  }
+}
+
+function loadJustTcgUsage() {
+  const monthKey = getCurrentMonthKey();
+  if (justTcgUsageCache.currentMonth !== monthKey) {
+    justTcgUsageCache = {
+      ...justTcgUsageCache,
+      currentMonth: monthKey,
+      count: 0,
+      lastReset: new Date().toISOString()
+    };
+    saveJustTcgUsage(justTcgUsageCache).catch(() => {});
+  }
+  return { ...justTcgUsageCache };
+}
+
+async function saveJustTcgUsage(usage) {
+  justTcgUsageCache = { ...justTcgUsageCache, ...usage };
+  try {
+    await dbClient.setKv('justtcg_usage', justTcgUsageCache);
+  } catch (e) {
+    console.error('[JustTCG Usage] Errore salvataggio su Turso:', e.message);
+  }
+}
+
+function recordJustTcgCall() {
+  const usage = loadJustTcgUsage();
+  usage.count += 1;
+  saveJustTcgUsage(usage).catch(() => {});
+  return usage;
+}
+
+function getJustTcgApiKey(explicitKey) {
+  if (explicitKey && typeof explicitKey === 'string' && explicitKey.trim()) {
+    return explicitKey.trim();
+  }
+  if (JUSTTCG_API_KEY && JUSTTCG_API_KEY.trim()) {
+    return JUSTTCG_API_KEY.trim();
+  }
+  if (fs.existsSync(JUSTTCG_TOKEN_FILE)) {
+    try {
+      const saved = fs.readFileSync(JUSTTCG_TOKEN_FILE, 'utf-8').trim();
+      if (saved) {
+        JUSTTCG_API_KEY = saved;
+        return saved;
+      }
+    } catch (e) {}
+  }
+  return '';
+}
+
+function getJustTcgUsageStats() {
+  const usage = loadJustTcgUsage();
+  const key = getJustTcgApiKey();
+  const remaining = Math.max(0, usage.monthlyLimit - usage.count);
+  const isWarning = usage.count >= usage.warningThreshold;
+  const isExceeded = usage.count >= usage.monthlyLimit;
+  return {
+    configured: !!key,
+    currentMonth: usage.currentMonth,
+    count: usage.count,
+    monthlyLimit: usage.monthlyLimit,
+    remaining: remaining,
+    warningThreshold: usage.warningThreshold,
+    isWarning: isWarning,
+    isExceeded: isExceeded,
+    nextResetDate: getNextResetDateStr(),
+    daysUntilReset: getDaysUntilReset()
+  };
+}
+
+// ==========================================
+// 2FA AUTHENTICATION SYSTEM (RFC 6238 TOTP)
+// ==========================================
+const BASE32_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function base32Decode(base32) {
+  let cleaned = base32.toUpperCase().replace(/=+$/, '').replace(/\s+/g, '');
+  let bits = '';
+  for (let i = 0; i < cleaned.length; i++) {
+    let val = BASE32_CHARS.indexOf(cleaned.charAt(i));
+    if (val === -1) continue;
+    bits += val.toString(2).padStart(5, '0');
+  }
+  let bytes = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    bytes.push(parseInt(bits.substr(i, 8), 2));
+  }
+  return Buffer.from(bytes);
+}
+
+function generateSecret(length = 20) {
+  const bytes = crypto.randomBytes(length);
+  let base32 = '';
+  for (let i = 0; i < bytes.length; i++) {
+    base32 += BASE32_CHARS.charAt(bytes[i] % 32);
+  }
+  return base32;
+}
+
+function verifyTOTP(secret, userCode, window = 1) {
+  if (!secret || !userCode) return false;
+  const epoch = Math.floor(Date.now() / 1000);
+  const currentTime = Math.floor(epoch / 30);
+  const key = base32Decode(secret);
+  const codeStr = (userCode || '').trim();
+
+  for (let errorWindow = -window; errorWindow <= window; errorWindow++) {
+    const time = currentTime + errorWindow;
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(time));
+    const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+    const offset = hmac[hmac.length - 1] & 0xf;
+    const code = ((hmac[offset] & 0x7f) << 24 | (hmac[offset + 1] & 0xff) << 16 | (hmac[offset + 2] & 0xff) << 8 | (hmac[offset + 3] & 0xff)) % 1000000;
+    const genCode = code.toString().padStart(6, '0');
+    if (genCode === codeStr) return true;
+  }
+  return false;
+}
+
+function hashPassword(password, salt) {
+  return crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
+}
+
+let authConfig = {
+  enabled: false,
+  passwordHash: null,
+  salt: null,
+  totpSecret: null,
+  sessionSecret: crypto.randomBytes(32).toString('hex')
+};
+
+async function loadAuthConfig() {
+  try {
+    const data = await dbClient.getKv('auth_config');
+    if (data && data.enabled) {
+      authConfig = { ...authConfig, ...data };
+    }
+  } catch (e) {
+    console.error('[AuthConfig] Errore caricamento da Turso:', e.message);
+  }
+}
+
+async function saveAuthConfig() {
+  try {
+    await dbClient.setKv('auth_config', authConfig);
+  } catch (e) {
+    console.error('[AuthConfig] Errore salvataggio su Turso:', e.message);
+  }
+}
+
+function createSessionToken(userId = 'admin', rememberDays = 30) {
+  const expiresAt = Date.now() + (rememberDays * 24 * 60 * 60 * 1000);
+  const payload = `${userId}:${expiresAt}`;
+  const signature = crypto.createHmac('sha256', authConfig.sessionSecret).update(payload).digest('hex');
+  return Buffer.from(`${payload}:${signature}`).toString('base64');
+}
+
+function verifySessionToken(token) {
+  if (!authConfig.enabled) return true; // Auth disabled, open access
+  if (!token) return false;
+
+  try {
+    const raw = Buffer.from(token, 'base64').toString('utf-8');
+    const parts = raw.split(':');
+    if (parts.length !== 3) return false;
+    const [userId, expiresAtStr, signature] = parts;
+    const expiresAt = parseInt(expiresAtStr);
+
+    if (isNaN(expiresAt) || Date.now() > expiresAt) return false;
+
+    const expectedSig = crypto.createHmac('sha256', authConfig.sessionSecret).update(`${userId}:${expiresAt}`).digest('hex');
+    return signature === expectedSig;
+  } catch (e) {
+    return false;
+  }
+}
+
+function getBearerToken(req) {
+  const authHeader = req.headers['authorization'];
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.substring(7).trim();
+  }
+  return null;
+}
+
+// Memory caches for CardTrader API
+let expansionsCache = null;
+const blueprintsCache = new Map(); // expansionId -> Array of blueprints
+
+function formatNumberToCsv(val) {
+  if (val === undefined || val === null || isNaN(val)) return "0,00";
+  return Number(val).toFixed(2).replace('.', ',');
+}
+
+function cleanStr(str) {
+  return (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+// CardTrader HTTPS Request Helper
+function fetchCardTrader(endpointPath) {
+  return new Promise((resolve, reject) => {
+    if (!CARDTRADER_TOKEN) {
+      return reject(new Error("Token CardTrader non configurato"));
+    }
+
+    const options = {
+      hostname: 'api.cardtrader.com',
+      path: endpointPath,
+      headers: {
+        'Authorization': 'Bearer ' + CARDTRADER_TOKEN,
+        'User-Agent': 'CardVault-TCG/2.0'
+      }
+    };
+
+    const req = https.get(options, res => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        if (res.statusCode === 401) {
+          return reject(new Error("Token CardTrader non valido o scaduto"));
+        }
+        if (res.statusCode >= 400) {
+          return reject(new Error(`Errore CardTrader API HTTP ${res.statusCode}: ${data}`));
+        }
+        try {
+          resolve(JSON.parse(data));
+        } catch (e) {
+          resolve(data);
+        }
+      });
+    });
+
+    req.on('error', reject);
+    req.setTimeout(15000, () => {
+      req.destroy();
+      reject(new Error("Timeout richiesta CardTrader API"));
+    });
+  });
+}
+
+// Get all expansions (cached for all games)
+async function getAllExpansions() {
+  if (expansionsCache) return expansionsCache;
+  const allExpansions = await fetchCardTrader('/api/v2/expansions');
+  if (Array.isArray(allExpansions)) {
+    expansionsCache = allExpansions;
+    return expansionsCache;
+  }
+  return [];
+}
+
+// Get blueprints for an expansion with pagination (cached)
+async function getExpansionBlueprints(expansionId) {
+  if (blueprintsCache.has(expansionId)) {
+    return blueprintsCache.get(expansionId);
+  }
+
+  let allBlueprints = [];
+  for (let page = 1; page <= 12; page++) {
+    try {
+      const list = await fetchCardTrader(`/api/v2/blueprints?expansion_id=${expansionId}&page=${page}`);
+      if (!list || !Array.isArray(list) || list.length === 0) break;
+      allBlueprints = allBlueprints.concat(list);
+      if (list.length < 50) break;
+    } catch (err) {
+      break;
+    }
+  }
+
+  blueprintsCache.set(expansionId, allBlueprints);
+  return allBlueprints;
+}
+
+function getTargetLangCode(langStr) {
+  if (!langStr) return null;
+  const l = langStr.toLowerCase();
+  if (l.includes('ita')) return 'it';
+  if (l.includes('ing') || l.includes('en')) return 'en';
+  if (l.includes('ted') || l.includes('de')) return 'de';
+  if (l.includes('fra') || l.includes('fr')) return 'fr';
+  if (l.includes('spa') || l.includes('es')) return 'es';
+  if (l.includes('gia') || l.includes('jp') || l.includes('ja')) return 'ja';
+  return null;
+}
+
+function getTargetConditions(condStr) {
+  if (!condStr) return ['Near Mint', 'Slightly Played'];
+  const c = condStr.toLowerCase();
+  if (c.includes('near') || c.includes('nm')) return ['Near Mint', 'Slightly Played'];
+  if (c.includes('exc') || c.includes('ex') || c.includes('slight')) return ['Near Mint', 'Slightly Played', 'Moderately Played'];
+  if (c.includes('good') || c.includes('gd') || c.includes('light') || c.includes('lp')) return ['Near Mint', 'Slightly Played', 'Moderately Played', 'Played'];
+  return ['Near Mint', 'Slightly Played', 'Moderately Played', 'Played', 'Poor'];
+}
+
+function extractFilteredCardTraderPrices(items, card) {
+  const getPrice = p => (p.price_cents ? p.price_cents / 100 : (p.price && p.price.cents ? p.price.cents / 100 : 0));
+  const targetLang = getTargetLangCode(card.language);
+  const targetConds = getTargetConditions(card.condition);
+  const is1st = (card.edition || '').toLowerCase().includes('1');
+
+  const checkLang = (ph, langCode) => {
+      return (ph.yugioh_language === langCode || ph.mtg_language === langCode || ph.pokemon_language === langCode || ph.language === langCode);
+  };
+
+  let matched = [];
+  let filterLevel = '';
+
+  const tryMatch = (lang) => {
+    // Level 1: Lang + Condition + 1st Edition
+    if (lang && is1st) {
+      matched = items.filter(p => {
+        const ph = p.properties_hash || {};
+        return checkLang(ph, lang) && targetConds.includes(ph.condition) && ph.first_edition === true;
+      });
+      if (matched.length > 0) { filterLevel = lang.toUpperCase() + ' - ' + (card.condition || 'NM') + ' - 1 Edizione'; return true; }
+    }
+
+    // Level 2: Lang + Condition
+    if (lang) {
+      matched = items.filter(p => {
+        const ph = p.properties_hash || {};
+        return checkLang(ph, lang) && targetConds.includes(ph.condition);
+      });
+      if (matched.length > 0) { filterLevel = lang.toUpperCase() + ' - ' + (card.condition || 'NM'); return true; }
+    }
+
+    // Level 3: Lang Only
+    if (lang) {
+      matched = items.filter(p => {
+        const ph = p.properties_hash || {};
+        return checkLang(ph, lang);
+      });
+      if (matched.length > 0) { filterLevel = lang.toUpperCase() + ' (Tutte Condizioni)'; return true; }
+    }
+    return false;
+  };
+
+  let found = tryMatch(targetLang);
+  
+  if (!found && targetLang !== 'en') {
+      found = tryMatch('en');
+      if (found) {
+          filterLevel = '⚠️ Stima su EN: ' + filterLevel;
+      }
+  }
+
+  // Level 4: Global Condition
+  if (!found) {
+    matched = items.filter(p => {
+      const ph = p.properties_hash || {};
+      return targetConds.includes(ph.condition);
+    });
+    if (matched.length > 0) { filterLevel = 'Globale - ' + (card.condition || 'NM'); }
+  }
+
+  // Level 5: Global All
+  if (matched.length === 0) {
+    matched = items;
+    filterLevel = 'Globale (Tutti)';
+  }
+
+  const prices = matched.map(getPrice).filter(p => p > 0).sort((a, b) => a - b);
+  return { prices, matchedCount: matched.length, totalCount: items.length, filterLevel };
+}
+
+// Find live CardTrader price for a single card (Filtered by Language, Condition & Edition)
+async function fetchCardTraderPrice(card) {
+  // Ultra-fast exact lookup if blueprintId is available
+  if (card.blueprintId) {
+    try {
+      const mkt = await fetchCardTrader('/api/v2/marketplace/products?blueprint_id=' + card.blueprintId);
+      if (mkt) {
+        const prods = Array.isArray(mkt) ? mkt : (mkt[card.blueprintId] || Object.values(mkt).flat());
+        if (prods && prods.length > 0) {
+          const { prices, matchedCount, totalCount, filterLevel } = extractFilteredCardTraderPrices(prods, card);
+          if (prices.length > 0) {
+            const minPrice = prices[0];
+            const sampleSize = Math.max(1, Math.min(5, prices.length));
+            const sample = prices.slice(0, sampleSize);
+            const trendPrice = sample.reduce((a, b) => a + b, 0) / sample.length;
+
+            return {
+              success: true,
+              blueprintId: card.blueprintId,
+              minPrice: parseFloat(minPrice.toFixed(2)),
+              trendPrice: parseFloat(trendPrice.toFixed(2)),
+              listingsCount: totalCount,
+              matchedListingsCount: matchedCount,
+              filterLevel: filterLevel,
+              blueprint: { id: card.blueprintId, name: card.englishName }
+            };
+          }
+        }
+      }
+    } catch(e) {}
+  }
+
+  const allExpansions = await getAllExpansions();
+  // Nel fetchCardTraderPrice potremmo avere carte non yugioh, ma manteniamo la ricerca sull'espansione.
+  const expansions = allExpansions;
+  const codePrefix = (card.code || '').split('-')[0].toLowerCase().trim();
+  const cardCleanName = cleanStr(card.englishName || card.name);
+  const cleanExpName = cleanStr(card.expansion);
+
+  let exp = expansions.find(e => e.code.toLowerCase() === codePrefix);
+  if (!exp) {
+    exp = expansions.find(e => cleanStr(e.name) === cleanExpName);
+  }
+  if (!exp) {
+    exp = expansions.find(e => cleanStr(e.name).includes(cleanExpName) || cleanExpName.includes(cleanStr(e.name)));
+  }
+
+  if (!exp) {
+    return { success: false, reason: `Espansione non trovata per codice ${card.code}` };
+  }
+
+  const blueprints = await getExpansionBlueprints(exp.id);
+  if (!blueprints || blueprints.length === 0) {
+    return { success: false, reason: `Nessuna carta trovata nell'espansione ${exp.name}` };
+  }
+
+  const targetRarity = cleanStr(card.rarity);
+  let matchedBp = blueprints.find(b => cleanStr(b.name) === cardCleanName && cleanStr(b.version) === targetRarity);
+  
+  if (!matchedBp) {
+    matchedBp = blueprints.find(b => cleanStr(b.name) === cardCleanName && targetRarity.includes(cleanStr(b.version)));
+  }
+  if (!matchedBp) {
+    matchedBp = blueprints.find(b => cleanStr(b.name) === cardCleanName);
+  }
+  if (!matchedBp) {
+    matchedBp = blueprints.find(b => cleanStr(b.name).includes(cardCleanName) || cardCleanName.includes(cleanStr(b.name)));
+  }
+
+  if (!matchedBp) {
+    return { success: false, reason: `Blueprint "${card.englishName || card.name}" non trovato in ${exp.name}` };
+  }
+
+  const productsMap = await fetchCardTrader(`/api/v2/marketplace/products?blueprint_id=${matchedBp.id}`);
+  const items = (productsMap && productsMap[matchedBp.id]) || [];
+
+  if (items.length === 0) {
+    return {
+      success: true,
+      blueprintId: matchedBp.id,
+      blueprintName: matchedBp.name,
+      expansionName: exp.name,
+      minPrice: Number(card.ctMin) || 0,
+      trendPrice: Number(card.ctTrend) || 0,
+      listingsCount: 0,
+      note: "Nessuna inserzione attiva al momento su CardTrader (mantenuti prezzi correnti)"
+    };
+  }
+
+  const { prices, matchedCount, totalCount, filterLevel } = extractFilteredCardTraderPrices(items, card);
+
+  if (prices.length === 0) {
+    return { success: false, reason: "Nessun prezzo valido trovato tra le inserzioni" };
+  }
+
+  const minPrice = prices[0];
+  const sampleSize = Math.max(1, Math.min(5, prices.length));
+  const sample = prices.slice(0, sampleSize);
+  const trendPrice = sample.reduce((a, b) => a + b, 0) / sample.length;
+
+  return {
+    success: true,
+    blueprintId: matchedBp.id,
+    blueprintName: matchedBp.name,
+    blueprintVersion: matchedBp.version,
+    expansionName: exp.name,
+    minPrice: Number(minPrice.toFixed(2)),
+    trendPrice: Number(trendPrice.toFixed(2)),
+    listingsCount: totalCount,
+    matchedListingsCount: matchedCount,
+    filterLevel: filterLevel,
+    allPrices: prices
+  };
+}
+
+// Convert JSON cards back to the exact format of Listino_Prezzi_Yugioh_Cardmarket_CardTrader.csv
+function convertCardsToCsv(cards) {
+  const header = "N�;Nome Carta;Espansione;Codice Carta;Rarit�;Edizione / Artwork;Lingua;Stato / Condizione;Cardmarket Min (�);Cardmarket Trend (�);CardTrader Min (�);CardTrader Trend (�);eBay Min (�);eBay Trend (�);Note;Gioco";
+  
+  let totalCmMin = 0;
+  let totalCmTrend = 0;
+  let totalCtMin = 0;
+  let totalCtTrend = 0;
+  let totalEbMin = 0;
+  let totalEbTrend = 0;
+
+  const rows = cards.map((card, idx) => {
+    const num = card.num || (idx + 1);
+    const cmMin = Number(card.cmMin) || 0;
+    const cmTrend = Number(card.cmTrend) || 0;
+    const ctMin = Number(card.ctMin) || 0;
+    const ctTrend = Number(card.ctTrend) || 0;
+    const ebMin = Number(card.ebMin) || (ctMin * 0.98);
+    const ebTrend = Number(card.ebTrend) || (ctTrend * 1.02);
+
+    totalCmMin += cmMin;
+    totalCmTrend += cmTrend;
+    totalCtMin += ctMin;
+    totalCtTrend += ctTrend;
+    totalEbMin += ebMin;
+    totalEbTrend += ebTrend;
+
+    return [
+      num,
+      `"${(card.name || '').replace(/"/g, '""')}"`,
+      `"${(card.expansion || '').replace(/"/g, '""')}"`,
+      `"${(card.code || '').replace(/"/g, '""')}"`,
+      `"${(card.rarity || '').replace(/"/g, '""')}"`,
+      `"${(card.edition || '').replace(/"/g, '""')}"`,
+      `"${(card.language || '').replace(/"/g, '""')}"`,
+      `"${(card.condition || '').replace(/"/g, '""')}"`,
+      formatNumberToCsv(cmMin),
+      formatNumberToCsv(cmTrend),
+      formatNumberToCsv(ctMin),
+      formatNumberToCsv(ctTrend),
+      formatNumberToCsv(ebMin),
+      formatNumberToCsv(ebTrend),
+      `"${(card.notes || '').replace(/"/g, '""')}"`,
+      `"${(card.game || 'yugioh').replace(/"/g, '""')}"`
+    ].join(';');
+  });
+
+  const totalRow = [
+    "",
+    `TOTALE LOTTO (${cards.length} Carte)`,
+    "-", "-", "-", "-", "-", "-",
+    formatNumberToCsv(totalCmMin),
+    formatNumberToCsv(totalCmTrend),
+    formatNumberToCsv(totalCtMin),
+    formatNumberToCsv(totalCtTrend),
+    formatNumberToCsv(totalEbMin),
+    formatNumberToCsv(totalEbTrend),
+    "Totale valore lotto completo sincronizzato da CardVault TCG",
+    ""
+  ].join(';');
+
+  return "\uFEFF" + header + '\r\n' + rows.join('\r\n') + '\r\n\r\n' + totalRow + '\r\n';
+}
+
+// In-memory portfolio cache hydrated from Turso at startup + write-through async persistence
+let portfolioCache = {
+  cards: [],
+  wants: [],
+  lastUpdated: new Date().toLocaleString("it-IT"),
+  lastUpdatedIso: new Date().toISOString()
+};
+
+async function hydrateProviderTokensFromDb() {
+  try {
+    if (!CARDTRADER_TOKEN) {
+      const savedCt = await dbClient.getKv('cardtrader_token');
+      if (typeof savedCt === 'string' && savedCt.trim()) {
+        CARDTRADER_TOKEN = savedCt.trim();
+      }
+    }
+    if (!JUSTTCG_API_KEY) {
+      const savedJt = await dbClient.getKv('justtcg_api_key');
+      if (typeof savedJt === 'string' && savedJt.trim()) {
+        JUSTTCG_API_KEY = savedJt.trim();
+      }
+    }
+  } catch (e) {}
+}
+
+async function hydratePortfolioFromDb() {
+  const isoNow = new Date().toISOString();
+  try {
+    const fromDb = await dbClient.loadPortfolio();
+    if (fromDb) {
+      (fromDb.cards || []).forEach(c => { if (!c.updatedAt) c.updatedAt = isoNow; });
+      (fromDb.wants || []).forEach(w => { if (!w.updatedAt) w.updatedAt = isoNow; });
+      portfolioCache = {
+        cards: fromDb.cards || [],
+        wants: fromDb.wants || [],
+        lastUpdated: fromDb.lastUpdated || new Date().toLocaleString("it-IT"),
+        lastUpdatedIso: fromDb.lastUpdatedIso || isoNow
+      };
+      return portfolioCache;
+    }
+  } catch (e) {
+    console.error('[hydratePortfolioFromDb] Errore caricamento da Turso:', e.message);
+  }
+
+  // Fallback read-only a cards-data.js se il DB cloud è ancora vuoto
+  try {
+    const cardsData = require('./cards-data.js');
+    const cards = (cardsData.DEFAULT_CARDS || []).map(c => ({ ...c, updatedAt: c.updatedAt || isoNow }));
+    const wants = (cardsData.DEFAULT_WANTS || []).map(w => ({ ...w, updatedAt: w.updatedAt || isoNow }));
+    portfolioCache = {
+      cards,
+      wants,
+      lastUpdated: new Date().toLocaleString("it-IT"),
+      lastUpdatedIso: isoNow
+    };
+  } catch (e) {
+    portfolioCache = {
+      cards: [],
+      wants: [],
+      lastUpdated: new Date().toLocaleString("it-IT"),
+      lastUpdatedIso: isoNow
+    };
+  }
+  return portfolioCache;
+}
+
+// Centralized atomic persistence to in-memory cache + Turso cloud DB
+async function saveAllStores(cards, wants, lastUpdated) {
+  const ts = lastUpdated || new Date().toLocaleString("it-IT");
+  const isoNow = new Date().toISOString();
+
+  const existingPortfolio = portfolioCache;
+  const existingCardMap = new Map();
+  if (existingPortfolio && Array.isArray(existingPortfolio.cards)) {
+    existingPortfolio.cards.forEach(c => {
+      if (c.id !== undefined && c.id !== null) existingCardMap.set(`id:${c.id}`, c);
+      if (c.code) existingCardMap.set(`code:${c.code.toUpperCase().trim()}`, c);
+    });
+  }
+
+  // Ensure each card has an updatedAt timestamp
+  const processedCards = (cards || []).map(card => {
+    let cardUpdatedAt = card.updatedAt;
+    if (!cardUpdatedAt) {
+      const existing = (card.id !== undefined && existingCardMap.get(`id:${card.id}`)) ||
+                       (card.code && existingCardMap.get(`code:${card.code.toUpperCase().trim()}`));
+      cardUpdatedAt = (existing && existing.updatedAt) ? existing.updatedAt : isoNow;
+    }
+    return {
+      ...card,
+      updatedAt: cardUpdatedAt
+    };
+  });
+
+  // If wants not passed, preserve existing
+  const finalWants = wants !== undefined && wants !== null
+    ? wants
+    : (existingPortfolio?.wants || []);
+
+  const existingWantMap = new Map();
+  if (existingPortfolio && Array.isArray(existingPortfolio.wants)) {
+    existingPortfolio.wants.forEach(w => {
+      if (w.id !== undefined && w.id !== null) existingWantMap.set(`id:${w.id}`, w);
+      if (w.code) existingWantMap.set(`code:${w.code.toUpperCase().trim()}`, w);
+    });
+  }
+
+  const processedWants = (finalWants || []).map(want => {
+    let wantUpdatedAt = want.updatedAt;
+    if (!wantUpdatedAt) {
+      const existing = (want.id !== undefined && existingWantMap.get(`id:${want.id}`)) ||
+                       (want.code && existingWantMap.get(`code:${want.code.toUpperCase().trim()}`));
+      wantUpdatedAt = (existing && existing.updatedAt) ? existing.updatedAt : isoNow;
+    }
+    return {
+      ...want,
+      updatedAt: wantUpdatedAt
+    };
+  });
+
+  const portfolioData = {
+    cards: processedCards,
+    wants: processedWants,
+    lastUpdated: ts,
+    lastUpdatedIso: isoNow
+  };
+
+  portfolioCache = portfolioData;
+
+  await dbClient.savePortfolio(portfolioData, { replace: true });
+  console.log(`[Turso Sync] Salvataggio completato: ${portfolioData.cards.length} carte e ${portfolioData.wants.length} wants persistiti su Turso.`);
+  return portfolioData;
+}
+
+
+// Parse raw CSV string to card array
+function parseCsvCards(csvText) {
+  if (!csvText) return [];
+  const lines = csvText.split(/\r?\n/).filter(line => line.trim() !== "");
+  if (lines.length < 2) return [];
+
+  const separator = lines[0].includes(";") ? ";" : ",";
+  const cards = [];
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith(";TOTALE")) continue;
+
+    const tokens = [];
+    let cur = "";
+    let insideQuote = false;
+
+    for (let charIndex = 0; charIndex < line.length; charIndex++) {
+      const char = line[charIndex];
+      if (char === '"') {
+        insideQuote = !insideQuote;
+      } else if (char === separator && !insideQuote) {
+        tokens.push(cur.trim().replace(/^"|"$/g, "").replace(/""/g, '"'));
+        cur = "";
+      } else {
+        cur += char;
+      }
+    }
+    tokens.push(cur.trim().replace(/^"|"$/g, "").replace(/""/g, '"'));
+
+    if (tokens.length >= 4 && tokens[1]) {
+      const parsePrice = (str) => {
+        if (!str) return 0;
+        const cleaned = str.replace(/[^0-9,.-]/g, "").replace(",", ".");
+        return parseFloat(cleaned) || 0;
+      };
+
+      const cmMin = parsePrice(tokens[8]);
+      const cmTrend = parsePrice(tokens[9]);
+      const ctMin = parsePrice(tokens[10]);
+      const ctTrend = parsePrice(tokens[11]);
+      const ebMin = parsePrice(tokens[12]) || parseFloat((cmMin * 1.02).toFixed(2));
+      const ebTrend = parsePrice(tokens[13]) || parseFloat((cmTrend * 1.02).toFixed(2));
+
+                  cards.push({
+        id: parseInt(tokens[0]) || i,
+        num: parseInt(tokens[0]) || i,
+        name: tokens[1] || "Sconosciuta",
+        englishName: tokens[1] || "Sconosciuta",
+        expansion: tokens[2] || "",
+        code: tokens[3] || "",
+        rarity: tokens[4] || "Rare",
+        edition: tokens[5] || "",
+        language: tokens[6] || "Italiano (ITA)",
+        condition: tokens[7] || "Near Mint",
+        cmMin, cmTrend, ctMin, ctTrend, ebMin, ebTrend,
+        baseCmMin: cmMin, baseCmTrend: cmTrend,
+        baseCtMin: ctMin, baseCtTrend: ctTrend,
+        baseEbMin: ebMin, baseEbTrend: ebTrend,
+        trendStatus: (cmTrend > cmMin * 1.15) ? "up" : "stable",
+        trendPct: (cmTrend > cmMin) ? parseFloat(((cmTrend - cmMin) / cmMin * 10).toFixed(1)) : 0,
+        notes: tokens[14] || "",
+        updatedAt: new Date().toISOString()
+      });
+    }
+  }
+  return cards;
+}
+
+// Retrieve portfolio state from in-memory cache hydrated from Turso
+function getStoredPortfolio() {
+  return {
+    cards: Array.isArray(portfolioCache.cards) ? portfolioCache.cards.slice() : [],
+    wants: Array.isArray(portfolioCache.wants) ? portfolioCache.wants.slice() : [],
+    lastUpdated: portfolioCache.lastUpdated || new Date().toLocaleString("it-IT"),
+    lastUpdatedIso: portfolioCache.lastUpdatedIso || new Date().toISOString()
+  };
+}
+
+
+// ==========================================
+// YGOPRODECK & JUSTTCG MULTI-MARKETPLACE ENGINE
+// ==========================================
+
+function normalizeRarity(r) {
+  const s = (r || '').toLowerCase().trim();
+  if (s.includes('ghost')) return 'ghost rare';
+  if (s.includes('starlight')) return 'starlight rare';
+  if (s.includes('quarter century') || s.includes('qcr')) return 'quarter century secret rare';
+  if (s.includes('ultimate') || s.includes('utr')) return 'ultimate rare';
+  if (s.includes('prismatic collector')) return 'prismatic collectors rare';
+  if (s.includes('collector') || s.includes('pcr')) return 'collectors rare';
+  if (s.includes('platinum secret')) return 'platinum secret rare';
+  if (s.includes('prismatic secret')) return 'prismatic secret rare';
+  if (s.includes('prismatic ultimate')) return 'prismatic ultimate rare';
+  if (s.includes('secret')) return 'secret rare';
+  if (s.includes('ultra')) return 'ultra rare';
+  if (s.includes('super')) return 'super rare';
+  if (s.includes('common') || s.includes('short')) return 'common';
+  if (s.includes('rare')) return 'rare';
+  return s;
+}
+
+function cleanCardNameForYgo(name) {
+  return (name || '')
+    .replace(/\s*\(V\.\d+\)/gi, '')
+    .replace(/\s*Alternate Art.*/gi, '')
+    .replace(/l'Invocatore/gi, 'the Invoker')
+    .replace(/\/Assault Mode/gi, '/Assault Mode')
+    .trim();
+}
+
+function fetchYgoProDeck(card) {
+  return new Promise((resolve) => {
+    const rawName = card.englishName || card.name;
+    const cleanName = cleanCardNameForYgo(rawName);
+    const url = 'https://db.ygoprodeck.com/api/v7/cardinfo.php?name=' + encodeURIComponent(cleanName);
+
+    const req = https.get(url, { headers: { 'User-Agent': 'CardVault-TCG/2.0' } }, res => {
+      let d = '';
+      res.on('data', c => d += c);
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(d);
+          if (j.data && j.data.length > 0) {
+            const ygo = j.data[0];
+            const img = ygo.card_images && ygo.card_images[0] ? ygo.card_images[0] : {};
+            const prices = ygo.card_prices && ygo.card_prices[0] ? ygo.card_prices[0] : {};
+            resolve({
+              success: true,
+              passcode: ygo.id ? String(ygo.id).replace(/\D/g, '').padStart(8, '0') : '',
+              imageUrl: img.image_url_small || img.image_url || null,
+              imageUrlLarge: img.image_url || null,
+              imageUrlCropped: img.image_url_cropped || null,
+              ygoprodeckUrl: ygo.ygoprodeck_url || ('https://ygoprodeck.com/card/' + encodeURIComponent(ygo.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'))),
+              cardType: ygo.type || '',
+              race: ygo.race || '',
+              attribute: ygo.attribute || '',
+              atk: ygo.atk,
+              def: ygo.def,
+              level: ygo.level || ygo.linkval,
+              archetype: ygo.archetype || '',
+              desc: ygo.desc || '',
+              prices: {
+                cardmarketFloor: parseFloat(prices.cardmarket_price) || 0,
+                tcgplayer: parseFloat(prices.tcgplayer_price) || 0,
+                ebay: parseFloat(prices.ebay_price) || 0,
+                amazon: parseFloat(prices.amazon_price) || 0
+              }
+            });
+          } else {
+            // Fallback to fuzzy search
+            const fuzzyUrl = 'https://db.ygoprodeck.com/api/v7/cardinfo.php?fname=' + encodeURIComponent(cleanName.split(' ')[0]);
+            https.get(fuzzyUrl, { headers: { 'User-Agent': 'CardVault-TCG/2.0' } }, fres => {
+              let fd = '';
+              fres.on('data', c => fd += c);
+              fres.on('end', () => {
+                try {
+                  const fj = JSON.parse(fd);
+                  if (fj.data && fj.data.length > 0) {
+                    const ygo = fj.data[0];
+                    const img = ygo.card_images && ygo.card_images[0] ? ygo.card_images[0] : {};
+                    resolve({
+                      success: true,
+                      passcode: ygo.id ? String(ygo.id).replace(/\D/g, '').padStart(8, '0') : '',
+                      imageUrl: img.image_url_small || img.image_url || null,
+                      imageUrlLarge: img.image_url || null,
+                      imageUrlCropped: img.image_url_cropped || null,
+                      cardType: ygo.type || '',
+                      desc: ygo.desc || '',
+                      prices: {}
+                    });
+                  } else {
+                    resolve({ success: false, reason: 'Carta non trovata su YGOPRODeck' });
+                  }
+                } catch(e) {
+                  resolve({ success: false, reason: e.message });
+                }
+              });
+            }).on('error', () => resolve({ success: false, reason: 'Network error fuzzy' }));
+          }
+        } catch(e) {
+          resolve({ success: false, reason: e.message });
+        }
+      });
+    });
+
+    req.on('error', e => resolve({ success: false, reason: e.message }));
+    req.setTimeout(8000, () => {
+      req.destroy();
+      resolve({ success: false, reason: 'Timeout richiesta YGOPRODeck' });
+    });
+  });
+}
+
+// JustTCG API Request Helper with Monthly Quota Tracking (1000 Calls/Month)
+function fetchJustTcgPrice(card, apiKey) {
+  return new Promise((resolve) => {
+    const key = getJustTcgApiKey(apiKey);
+    if (!key) {
+      return resolve({ success: false, reason: 'Nessuna API Key JustTCG configurata' });
+    }
+
+    const usage = loadJustTcgUsage();
+    if (usage.count >= usage.monthlyLimit) {
+      return resolve({
+        success: false,
+        quotaExceeded: true,
+        reason: `Limite mensile JustTCG raggiunto (${usage.count}/${usage.monthlyLimit} richieste). Riprova dopo il ${getNextResetDateStr()}.`
+      });
+    }
+
+    // Registra la chiamata API nel contatore mensile
+    recordJustTcgCall();
+
+    const cardCode = (card.code || '').toUpperCase().trim();
+    const cardName = card.englishName || card.name;
+    const cleanName = cleanCardNameForYgo(cardName);
+    
+    let gameParam = 'yugioh';
+    if (card.game) {
+       if (card.game === 'magic') gameParam = 'mtg';
+       else if (card.game === 'pokemon') gameParam = 'pokemon';
+       else if (card.game === 'riftbound') gameParam = 'riftbound';
+       else gameParam = card.game;
+    }
+    
+    const url = `https://api.justtcg.com/v1/cards?q=${encodeURIComponent(cleanName)}&game=${gameParam}`;
+
+    console.log(`[JustTCG API Call #${usage.count + 1}] Ricerca: "${cleanName}" (${cardCode}) per gioco ${gameParam}`);
+
+    const req = https.get(url, {
+      headers: {
+        'x-api-key': key,
+        'User-Agent': 'CardVault-TCG/2.0'
+      }
+    }, res => {
+      let d = '';
+      res.on('data', c => d += c);
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(d);
+          if (j.data && Array.isArray(j.data) && j.data.length > 0) {
+            const cardCode = (card.code || '').toUpperCase().trim();
+            const baseCode = cardCode.replace(/-IT/i, '-EN').replace(/-[A-Z]{2}/, '-EN');
+            const targetRarity = normalizeRarity(card.rarity);
+            const targetExp = cleanStr(card.expansion);
+
+            // Hierarchical Scoring Matcher (Codice + Rarità + Espansione)
+            let match = null;
+            let bestScore = -1;
+
+            for (const item of j.data) {
+              let score = 0;
+              const itemNum = (item.number || '').toUpperCase().trim();
+              const itemRarity = normalizeRarity(item.rarity || item.name);
+              const itemExp = cleanStr(item.set_name);
+              const itemName = (item.name || '').toLowerCase();
+
+              // 1. Corrispondenza Codice / Numero Carta
+              if (itemNum) {
+                if (itemNum === cardCode || itemNum === baseCode) {
+                  score += 50;
+                } else if (cardCode.includes(itemNum) || itemNum.includes(baseCode)) {
+                  score += 35;
+                }
+              }
+
+              // 2. Corrispondenza Rarità (Cruciale per Ghost, Ultimate, QCR, Secret)
+              if (targetRarity) {
+                if (itemRarity === targetRarity || itemName.includes(targetRarity) || (item.rarity && item.rarity.toLowerCase().includes(targetRarity))) {
+                  score += 45;
+                } else if (targetRarity.includes(itemRarity) && itemRarity.length > 3) {
+                  score += 25;
+                } else {
+                  // Forte penalità se la carta è Ghost/Ultimate/QCR/Secret e l'item è Common/Ultra/Super
+                  score -= 25;
+                }
+              }
+
+              // 3. Corrispondenza Espansione
+              if (targetExp && itemExp) {
+                if (itemExp === targetExp || itemExp.includes(targetExp) || targetExp.includes(itemExp)) {
+                  score += 25;
+                }
+              }
+
+              if (score > bestScore) {
+                bestScore = score;
+                match = item;
+              }
+            }
+
+            // Safety threshold: se il punteggio è troppo basso, non sovrascrivere
+            if (bestScore < 30) {
+              match = null;
+            }
+
+            if (match && match.variants && match.variants.length > 0) {
+                            // Mapping condizioni CardVault -> JustTCG (TCGPlayer)
+              const targetCondName = (card.condition || 'Near Mint').toLowerCase();
+              let targetTcgConds = [];
+              if (targetCondName.includes('near') || targetCondName === 'nm') targetTcgConds = ['Near Mint'];
+              else if (targetCondName.includes('slight') || targetCondName.includes('light') || targetCondName.includes('lp') || targetCondName.includes('sp')) targetTcgConds = ['Lightly Played', 'Near Mint'];
+              else if (targetCondName.includes('moderat') || targetCondName.includes('mp')) targetTcgConds = ['Moderately Played', 'Lightly Played', 'Near Mint'];
+              else if (targetCondName.includes('play') || targetCondName.includes('pl')) targetTcgConds = ['Heavily Played', 'Moderately Played', 'Lightly Played', 'Near Mint'];
+              else if (targetCondName.includes('poor') || targetCondName.includes('damag')) targetTcgConds = ['Damaged', 'Heavily Played'];
+              else targetTcgConds = ['Near Mint'];
+
+              const is1st = (card.edition || '').toLowerCase().includes('1');
+              let nmVar = null;
+
+              // Cerca combinazione Esatta Condizione + Edizione
+              for (const tc of targetTcgConds) {
+                 nmVar = match.variants.find(v => v.condition === tc && (is1st ? (v.printing === '1st Edition' || v.id.includes('1st-edition')) : true));
+                 if (nmVar) break;
+              }
+              
+              // Fallback senza vincolo di Edizione
+              if (!nmVar && is1st) { 
+                 for (const tc of targetTcgConds) {
+                    nmVar = match.variants.find(v => v.condition === tc);
+                    if (nmVar) break;
+                 }
+              }
+              
+              // Fallback ultima spiaggia
+              if (!nmVar && match.variants.length > 0) {
+                 nmVar = match.variants[0];
+              }
+
+              const priceUsd = Number(nmVar.price) || Number(nmVar.avgPrice) || 0;
+              const avgUsd = Number(nmVar.avgPrice) || Number(nmVar.avgPrice30d) || (priceUsd > 0 ? priceUsd * 1.12 : 0);
+
+              const priceEuro = priceUsd > 0 ? parseFloat((priceUsd * 0.92).toFixed(2)) : 0;
+              const trendEuro = avgUsd > 0 ? parseFloat((avgUsd * 0.92).toFixed(2)) : (priceEuro > 0 ? parseFloat((priceEuro * 1.15).toFixed(2)) : 0);
+
+              const stats = getJustTcgUsageStats();
+              console.log(`[JustTCG Result] Trovata "${match.name}" (${match.number} - ${match.rarity}) -> Min €${priceEuro} | Trend €${trendEuro} [Chiamate usate: ${stats.count}/${stats.monthlyLimit}]`);
+
+              resolve({
+                success: true,
+                cardName: match.name,
+                setNumber: match.number,
+                rarity: match.rarity,
+                cmMin: priceEuro,
+                cmTrend: trendEuro,
+                tcgMin: priceUsd,
+                tcgTrend: parseFloat((avgUsd).toFixed(2)),
+                usage: stats
+              });
+              return;
+            }
+          }
+          console.log(`[JustTCG] Nessun prezzo trovato per "${cleanName}"`);
+          resolve({ success: false, reason: 'Nessun prezzo valido trovato da JustTCG', usage: getJustTcgUsageStats() });
+        } catch(e) {
+          console.error('[JustTCG Parse Error]', e.message);
+          resolve({ success: false, reason: e.message, usage: getJustTcgUsageStats() });
+        }
+      });
+    });
+
+    req.on('error', e => {
+      console.error('[JustTCG Network Error]', e.message);
+      resolve({ success: false, reason: e.message, usage: getJustTcgUsageStats() });
+    });
+    req.setTimeout(8000, () => {
+      req.destroy();
+      resolve({ success: false, reason: 'Timeout richiesta JustTCG', usage: getJustTcgUsageStats() });
+    });
+  });
+}
+
+// Combined Multi-Marketplace Sync
+async function fetchMultiMarketplaceCard(card, justTcgKey) {
+  const ygoRes = await fetchYgoProDeck(card);
+  let updated = { ...card };
+  let logItem = {
+    cardName: card.name,
+    code: card.code,
+    sources: []
+  };
+
+  if (ygoRes.success) {
+    updated.imageUrl = ygoRes.imageUrl || updated.imageUrl;
+    updated.imageUrlLarge = ygoRes.imageUrlLarge || updated.imageUrlLarge;
+    updated.imageUrlCropped = ygoRes.imageUrlCropped || updated.imageUrlCropped;
+    updated.cardType = ygoRes.cardType || updated.cardType;
+    updated.desc = ygoRes.desc || updated.desc;
+    updated.archetype = ygoRes.archetype || updated.archetype;
+    updated.atk = ygoRes.atk !== undefined ? ygoRes.atk : updated.atk;
+    updated.def = ygoRes.def !== undefined ? ygoRes.def : updated.def;
+    updated.level = ygoRes.level !== undefined ? ygoRes.level : updated.level;
+    updated.attribute = ygoRes.attribute || updated.attribute;
+
+    logItem.sources.push('YGOPRODeck (Immagine HD & Dati)');
+
+    // Store YGOPRODeck canonical URL and metadata
+    if (ygoRes.ygoprodeckUrl) {
+      updated.ygoprodeckUrl = ygoRes.ygoprodeckUrl;
+    }
+    // Only update eBay price from generic floor IF the card is a low-value common/bulk card (< 3 EUR)
+    // to avoid overwriting high-value vintage/foil printings with 0.99$ generic reprint prices
+    if (ygoRes.prices && ygoRes.prices.ebay > 0) {
+      const ebEuro = parseFloat((ygoRes.prices.ebay * 0.92).toFixed(2));
+      if (ebEuro > 0 && (!updated.ebMin || updated.ebMin <= 3.00)) {
+        logItem.oldEbMin = updated.ebMin;
+        logItem.newEbMin = ebEuro;
+        updated.ebMin = ebEuro;
+        updated.ebTrend = parseFloat((ebEuro * 1.2).toFixed(2));
+        updated.baseEbMin = ebEuro;
+        updated.baseEbTrend = updated.ebTrend;
+        logItem.sources.push('eBay Base Floor');
+      }
+    }
+  }
+
+  // Try JustTCG if configured
+  const key = getJustTcgApiKey(justTcgKey);
+  let justUsage = null;
+  if (key) {
+    const justRes = await fetchJustTcgPrice(card, key);
+    if (justRes.usage) justUsage = justRes.usage;
+    if (justRes.success) {
+      if (justRes.cmMin > 0) {
+        logItem.oldCmMin = updated.cmMin;
+        logItem.newCmMin = justRes.cmMin;
+        updated.cmMin = justRes.cmMin;
+        updated.baseCmMin = justRes.cmMin;
+        logItem.sources.push(`JustTCG Cardmarket Min €${justRes.cmMin}`);
+      }
+      if (justRes.cmTrend > 0) {
+        logItem.oldCmTrend = updated.cmTrend;
+        logItem.newCmTrend = justRes.cmTrend;
+        updated.cmTrend = justRes.cmTrend;
+        updated.baseCmTrend = justRes.cmTrend;
+        logItem.sources.push(`JustTCG Cardmarket Trend €${justRes.cmTrend}`);
+      }
+    } else if (justRes.reason) {
+      logItem.sources.push(`JustTCG: ${justRes.reason}`);
+    }
+  }
+
+  return { success: true, card: updated, log: logItem, usage: justUsage || getJustTcgUsageStats() };
+}
+
+const mimeTypes = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg'
+};
+
+const server = http.createServer(async (req, res) => {
+  // CORS Headers
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // ==========================================
+  // HEALTH CHECK ENDPOINT (RENDER + TURSO PING)
+  // ==========================================
+  const reqPath = (req.url || '/').split('?')[0];
+  if (reqPath === '/health' && req.method === 'GET') {
+    try {
+      await dbClient.pingDb();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        status: 'ok',
+        db: 'ok',
+        uptime: Math.floor(process.uptime())
+      }));
+    } catch (err) {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        status: 'error',
+        db: 'unreachable',
+        uptime: Math.floor(process.uptime())
+      }));
+    }
+    return;
+  }
+
+  // ==========================================
+  // AUTHENTICATION API ROUTES (2FA)
+  // ==========================================
+  if (req.url === '/api/auth/status' && req.method === 'GET') {
+    const token = getBearerToken(req);
+    const isValid = verifySessionToken(token);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      isSetup: authConfig.enabled,
+      isAuthenticated: isValid
+    }));
+    return;
+  }
+
+  // Init 2FA Setup: Generate secret and OTPAuth URL (Protected against overwrite)
+  if (req.url === '/api/auth/setup-init' && req.method === 'POST') {
+    if (authConfig.enabled) {
+      const token = getBearerToken(req);
+      if (!verifySessionToken(token)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          error: "La protezione 2FA è già attiva su questo Vault. Solo l'amministratore autenticato può riconfigurarla."
+        }));
+        return;
+      }
+    }
+
+    const secret = generateSecret(20);
+    const otpAuthUrl = `otpauth://totp/CardVault:Fgavagnin?secret=${secret}&issuer=CardVault`;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      success: true,
+      secret: secret,
+      otpAuthUrl: otpAuthUrl,
+      formattedSecret: secret.match(/.{1,4}/g).join(' ')
+    }));
+    return;
+  }
+
+  // Complete 2FA Setup: Validate first OTP & save password (Protected against overwrite)
+  if (req.url === '/api/auth/setup-complete' && req.method === 'POST') {
+    if (authConfig.enabled) {
+      const token = getBearerToken(req);
+      if (!verifySessionToken(token)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          error: "Operazione non consentita: la 2FA è già stata configurata. Impossibile sovrascrivere l'account senza autenticazione."
+        }));
+        return;
+      }
+    }
+
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const { password, secret, otpCode } = JSON.parse(body);
+        if (!password || password.length < 4) {
+          throw new Error("La password deve contenere almeno 4 caratteri");
+        }
+        if (!secret || !verifyTOTP(secret, otpCode)) {
+          throw new Error("Codice OTP non valido o scaduto. Inserisci il codice a 6 cifre visualizzato sulla tua app");
+        }
+
+        const salt = crypto.randomBytes(16).toString('hex');
+        const passwordHash = hashPassword(password, salt);
+
+        authConfig.enabled = true;
+        authConfig.passwordHash = passwordHash;
+        authConfig.salt = salt;
+        authConfig.totpSecret = secret;
+        authConfig.sessionSecret = crypto.randomBytes(32).toString('hex');
+
+        await saveAuthConfig();
+
+        const token = createSessionToken('admin', 30);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, token: token, message: "2FA attivata con successo!" }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // Login: Check Master Password + 6-digit TOTP Code
+  if (req.url === '/api/auth/login' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {
+      try {
+        const { password, otpCode, rememberMe } = JSON.parse(body);
+        if (!authConfig.enabled) {
+          // If not configured, allow access and create token
+          const token = createSessionToken('admin', 30);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, token: token }));
+          return;
+        }
+
+        const calculatedHash = hashPassword(password || '', authConfig.salt);
+        if (calculatedHash !== authConfig.passwordHash) {
+          throw new Error("Password non corretta");
+        }
+
+        if (!verifyTOTP(authConfig.totpSecret, otpCode)) {
+          throw new Error("Codice OTP a 6 cifre non valido o scaduto");
+        }
+
+        const days = rememberMe ? 30 : 1;
+        const token = createSessionToken('admin', days);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, token: token }));
+      } catch (err) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // ==========================================
+  // AUTH MIDDLEWARE FOR SENSITIVE API ENDPOINTS
+  // ==========================================
+  const isProtectedApi = (req.url.startsWith('/api/save') ||
+                          req.url.startsWith('/api/cardtrader') ||
+                          (req.url.startsWith('/api/portfolio') && req.method === 'POST'));
+
+  if (isProtectedApi && authConfig.enabled) {
+    const token = getBearerToken(req);
+    if (!verifySessionToken(token)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: "Accesso non autorizzato. Effettua il login 2FA." }));
+      return;
+    }
+  }
+
+  // API: Status Check
+  if (req.url === '/api/status' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      status: 'ok',
+      storage: 'turso',
+      cardTraderConnected: !!CARDTRADER_TOKEN,
+      twoFactorEnabled: authConfig.enabled,
+      timestamp: new Date().toISOString()
+    }));
+    return;
+  }
+
+  // API: CardTrader Token Status & Validation
+  if (req.url === '/api/cardtrader/status' && req.method === 'GET') {
+    try {
+      const info = await fetchCardTrader('/api/v2/info');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        connected: true,
+        user: info.name || "Utente CardTrader",
+        userId: info.user_id,
+        appId: info.id
+      }));
+    } catch (err) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        connected: false,
+        error: err.message
+      }));
+    }
+    return;
+  }
+
+  // API: Save new CardTrader token
+  if (req.url === '/api/cardtrader/set-token' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        const newToken = (payload.token || '').trim();
+        if (!newToken) throw new Error("Token vuoto");
+
+        CARDTRADER_TOKEN = newToken;
+        await dbClient.setKv('cardtrader_token', newToken);
+        expansionsCache = null;
+        blueprintsCache.clear();
+
+        const info = await fetchCardTrader('/api/v2/info');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, user: info.name }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+    // API: 1-Click Auto-Fill da CardTrader Blueprint URL o Cardmarket URL
+  if (req.url === '/api/cardtrader/lookup-blueprint' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        const urlStr = (payload.url || '').trim();
+        
+        // --- INIZIO: INTERPRETAZIONE URL CARDMARKET ---
+        if (urlStr.includes('cardmarket.com')) {
+          const cmMatch = urlStr.match(/cardmarket\.com\/[a-z]{2}\/([^\/]+)\/Products\/Singles\/([^\/]+)\/([^?]+)/i);
+          if (!cmMatch) throw new Error("URL Cardmarket non supportato o formato non valido.");
+          const cmGame = cmMatch[1].toLowerCase();
+          const cmExp = cmMatch[2].replace(/-/g, ' ');
+          const cmName = cmMatch[3].replace(/-/g, ' ');
+          
+          let gameMapped = "yugioh";
+          if (cmGame.includes('magic')) gameMapped = "magic";
+          if (cmGame.includes('pokemon')) gameMapped = "pokemon";
+
+          let langCode = payload.language || "Italiano (ITA)";
+          const langMatch = urlStr.match(/language=(\d+)/);
+          if (langMatch) {
+             const lMap = {'1': 'Inglese (EN)', '2': 'Francese (FR)', '3': 'Tedesco (DE)', '4': 'Spagnolo (ES)', '5': 'Italiano (ITA)', '6': 'Giapponese (JP)'};
+             if (lMap[langMatch[1]]) langCode = lMap[langMatch[1]];
+          }
+
+          let ygoData = { code: "", imageUrl: "", ygoprodeckUrl: "" };
+          if (gameMapped === "yugioh") {
+              const ygoRes = await fetchYgoProDeck({ englishName: cmName, name: cmName, expansion: cmExp });
+              if (ygoRes.success) {
+                  ygoData.ygoprodeckUrl = ygoRes.ygoprodeckUrl || "";
+                  ygoData.imageUrl = ygoRes.imageUrl || "";
+                  ygoData.code = ygoRes.code || "";
+              }
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({
+            success: true,
+            blueprintId: "",
+            cardTraderUrl: "",
+            name: cmName,
+            englishName: cmName,
+            expansion: cmExp,
+            rarity: "",
+            code: ygoData.code,
+            game: gameMapped,
+            ygoprodeckUrl: ygoData.ygoprodeckUrl,
+            imageUrl: ygoData.imageUrl,
+            imageUrlLarge: ygoData.imageUrl,
+            imageUrlCropped: ygoData.imageUrl,
+            language: langCode
+          }));
+        }
+        // --- FINE: INTERPRETAZIONE URL CARDMARKET ---
+
+        let blueprintId = null;
+        const match = urlStr.match(/(?:cards\/|^)(\d+)/);
+        if (match) blueprintId = parseInt(match[1], 10);
+        
+        if (!blueprintId) throw new Error("ID Blueprint non valido o non trovato nell'URL.");
+        
+        const bpData = await fetchCardTrader('/api/v2/blueprints/' + blueprintId);
+        if (!bpData || !bpData.id) throw new Error("Blueprint non trovato su CardTrader");
+        
+        const engName = bpData.name;
+        const rarity = bpData.version;
+        const expId = bpData.expansion_id;
+        
+        let expansionName = "Sconosciuta";
+        let game = "yugioh";
+        if (bpData.game_id === 4) game = "yugioh";
+        else if (bpData.game_id === 5) game = "pokemon";
+        else if (bpData.game_id === 22) game = "riftbound";
+        else if (bpData.game_id === 1) game = "magic";
+
+        const expansions = await getAllExpansions();
+        const exp = expansions.find(e => e.id === expId);
+        if (exp) expansionName = exp.name;
+
+        let ygoData = { ygoprodeckUrl: "", imageUrl: "", imageUrlLarge: "", imageUrlCropped: "", code: "" };
+        if (game === "yugioh") {
+            const ygoRes = await fetchYgoProDeck({ englishName: engName, name: engName, expansion: expansionName });
+            if (ygoRes.success) {
+                ygoData.ygoprodeckUrl = ygoRes.ygoprodeckUrl || "";
+                ygoData.imageUrl = ygoRes.imageUrl || "";
+                ygoData.imageUrlLarge = ygoRes.imageUrlLarge || "";
+                ygoData.imageUrlCropped = ygoRes.imageUrlCropped || "";
+                ygoData.code = ygoRes.code || "";
+            }
+        }
+
+        let ctRarity = rarity;
+        let ctCode = ygoData.code;
+
+        try {
+            const mkt = await fetchCardTrader('/api/v2/marketplace/products?blueprint_id=' + blueprintId);
+            const prods = Array.isArray(mkt) ? mkt : (mkt[blueprintId] || Object.values(mkt).flat());
+            if (prods && prods.length > 0) {
+                const ph = prods[0].properties_hash || {};
+                if (!ctRarity || game !== "yugioh") {
+                    ctRarity = ph.mtg_rarity || ph.pokemon_rarity || ph.rarity || ctRarity;
+                }
+                if (!ctCode || game !== "yugioh") {
+                    ctCode = ph.collector_number || ph.number || ph.code || ctCode;
+                }
+            }
+        } catch(e) {}
+
+        let ctImageUrl = "";
+        if (bpData.image && bpData.image.url) {
+          if (bpData.image.url.startsWith('/')) ctImageUrl = 'https://www.cardtrader.com' + bpData.image.url;
+          else ctImageUrl = bpData.image.url;
+        }
+
+        if (!ygoData.imageUrl && ctImageUrl) {
+            ygoData.imageUrl = ctImageUrl;
+            ygoData.imageUrlLarge = ctImageUrl;
+            ygoData.imageUrlCropped = ctImageUrl;
+        }
+        
+        const baseUrl = 'https://www.cardtrader.com/it/cards/';
+        const finalCtUrl = bpData.slug ? (baseUrl + bpData.slug) : (baseUrl + blueprintId);
+        
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          blueprintId: blueprintId,
+          cardTraderUrl: finalCtUrl,
+          name: engName,
+          englishName: engName,
+          expansion: expansionName,
+          rarity: ctRarity,
+          code: ctCode,
+          game: game,
+          ygoprodeckUrl: ygoData.ygoprodeckUrl,
+          imageUrl: ygoData.imageUrl,
+          imageUrlLarge: ygoData.imageUrlLarge,
+          imageUrlCropped: ygoData.imageUrlCropped
+        }));
+      } catch (err) {
+        console.error('[CardTrader Lookup] Errore:', err);
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Sync a Single Card with CardTrader
+  if (req.url === '/api/cardtrader/sync-single' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        const card = payload.card;
+        if (!card) throw new Error("Dati carta mancanti");
+
+        const result = await fetchCardTraderPrice(card);
+        if (result.success && result.listingsCount > 0) {
+          const currentData = getStoredPortfolio();
+          const cardIdx = (currentData.cards || []).findIndex(c => c.id === card.id || c.code === card.code || c.num === card.num);
+          if (cardIdx !== -1) {
+            currentData.cards[cardIdx].ctMin = result.minPrice;
+            currentData.cards[cardIdx].ctTrend = result.trendPrice;
+            currentData.cards[cardIdx].baseCtMin = result.minPrice;
+            currentData.cards[cardIdx].baseCtTrend = result.trendPrice;
+            currentData.cards[cardIdx].updatedAt = new Date().toISOString();
+            await saveAllStores(currentData.cards, currentData.wants, new Date().toLocaleString("it-IT"));
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: JustTCG Monthly Quota Usage & Warning Stats
+  if (req.url === '/api/justtcg/usage' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(getJustTcgUsageStats()));
+    return;
+  }
+
+  // API: Providers Configuration Status
+  if (req.url === '/api/config/providers' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      cardTrader: {
+        configured: !!CARDTRADER_TOKEN,
+        tokenMasked: CARDTRADER_TOKEN ? (CARDTRADER_TOKEN.slice(0, 10) + '...' + CARDTRADER_TOKEN.slice(-6)) : null
+      },
+      justTcg: {
+        configured: !!JUSTTCG_API_KEY,
+        keyMasked: JUSTTCG_API_KEY ? (JUSTTCG_API_KEY.slice(0, 4) + '...' + JUSTTCG_API_KEY.slice(-4)) : null,
+        usage: getJustTcgUsageStats()
+      },
+      ygoProDeck: {
+        configured: true,
+        status: "Attivo (100% Gratuito - 15 req/sec)",
+        provides: "Artwork HD, Statistiche Mostri, Descrizioni, Prezzi Base TCGplayer & eBay"
+      }
+    }));
+    return;
+  }
+
+  // API: Save Provider Configuration
+  if (req.url === '/api/config/providers' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        if (payload.justTcgKey !== undefined) {
+          JUSTTCG_API_KEY = payload.justTcgKey.trim();
+          await dbClient.setKv('justtcg_api_key', JUSTTCG_API_KEY);
+        }
+        if (payload.cardTraderToken !== undefined) {
+          CARDTRADER_TOKEN = payload.cardTraderToken.trim();
+          await dbClient.setKv('cardtrader_token', CARDTRADER_TOKEN);
+          expansionsCache = null;
+          blueprintsCache.clear();
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, message: "Impostazioni API salvate con successo!" }));
+      } catch(err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Single Card Multi-Marketplace Sync (YGOPRODeck + JustTCG)
+  if (req.url === '/api/marketplaces/sync-single' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        const card = payload.card;
+        if (!card) throw new Error("Dati carta mancanti");
+
+        const result = await fetchMultiMarketplaceCard(card, payload.justTcgKey);
+        result.card.updatedAt = new Date().toISOString();
+
+        // Auto-save updated card immediately to all stores on disk
+        const currentData = getStoredPortfolio();
+        const cardIdx = (currentData.cards || []).findIndex(c => c.id === card.id || c.code === card.code || c.num === card.num);
+        if (cardIdx !== -1) {
+          currentData.cards[cardIdx] = result.card;
+          await saveAllStores(currentData.cards, currentData.wants, new Date().toLocaleString("it-IT"));
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Batch Multi-Marketplace Sync for All Cards
+  if (req.url === '/api/marketplaces/sync-all' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        const inputCards = payload.cards || [];
+        if (inputCards.length === 0) throw new Error("Lista carte vuota");
+
+        console.log(`[Multi-Marketplace Sync] Inizio sincronizzazione per ${inputCards.length} carte...`);
+
+        const updatedCards = [];
+        const logs = [];
+
+        for (let i = 0; i < inputCards.length; i++) {
+          const card = inputCards[i];
+          try {
+            const resItem = await fetchMultiMarketplaceCard(card, payload.justTcgKey);
+            resItem.card.updatedAt = new Date().toISOString();
+            updatedCards.push(resItem.card);
+            logs.push(resItem.log);
+          } catch(itemErr) {
+            updatedCards.push(card);
+            logs.push({
+              cardName: card.name,
+              code: card.code,
+              error: itemErr.message
+            });
+          }
+          await new Promise(r => setTimeout(r, 100));
+        }
+
+        // Save updated cards to Turso cloud database immediately
+        const wants = payload.wants || [];
+        const lastUpdated = new Date().toLocaleString("it-IT");
+        await saveAllStores(updatedCards, wants, lastUpdated);
+
+        console.log(`[Multi-Marketplace Sync] Completato! ${updatedCards.length} carte arricchite con immagini e mercati.`);
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          cards: updatedCards,
+          logs: logs,
+          usage: getJustTcgUsageStats(),
+          message: `${updatedCards.length} carte sincronizzate con successo con YGOPRODeck, Immagini HD e Mercati Globali!`
+        }));
+      } catch (err) {
+        console.error('[Multi-Marketplace Sync] Errore:', err);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Full Batch Sync All Cards with CardTrader and Save directly to CSV
+  if (req.url === '/api/cardtrader/sync-all' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        const inputCards = payload.cards || [];
+        if (inputCards.length === 0) throw new Error("Lista carte vuota");
+
+        console.log(`[CardTrader Live Sync] Inizio sincronizzazione per ${inputCards.length} carte...`);
+
+        const updatedCards = [];
+        const logs = [];
+
+        for (let i = 0; i < inputCards.length; i++) {
+          const card = { ...inputCards[i] };
+          try {
+            const resPrice = await fetchCardTraderPrice(card);
+            if (resPrice.success && resPrice.listingsCount > 0) {
+              const oldMin = card.ctMin;
+              const oldTrend = card.ctTrend;
+
+              card.ctMin = resPrice.minPrice;
+              card.ctTrend = resPrice.trendPrice;
+              card.baseCtMin = resPrice.minPrice;
+              card.baseCtTrend = resPrice.trendPrice;
+              card.updatedAt = new Date().toISOString();
+
+              logs.push({
+                cardName: card.name,
+                code: card.code,
+                oldCtMin: oldMin,
+                newCtMin: resPrice.minPrice,
+                oldCtTrend: oldTrend,
+                newCtTrend: resPrice.trendPrice,
+                listings: resPrice.listingsCount,
+                matchedListings: resPrice.matchedListingsCount,
+                filterLevel: resPrice.filterLevel || 'Filtro Automatico',
+                expansion: resPrice.expansionName
+              });
+            } else {
+              logs.push({
+                cardName: card.name,
+                code: card.code,
+                status: 'no_listings',
+                note: resPrice.reason || resPrice.note || 'Nessuna inserzione attiva'
+              });
+            }
+          } catch (itemErr) {
+            logs.push({
+              cardName: card.name,
+              code: card.code,
+              status: 'error',
+              error: itemErr.message
+            });
+          }
+
+          card.updatedAt = card.updatedAt || new Date().toISOString();
+          updatedCards.push(card);
+          await new Promise(r => setTimeout(r, 100));
+        }
+
+        // Save updated cards to Turso cloud database immediately
+        const wants = payload.wants || [];
+        const lastUpdated = new Date().toLocaleString("it-IT");
+        await saveAllStores(updatedCards, wants, lastUpdated);
+
+        console.log(`[CardTrader Live Sync] Completato con successo! File CSV e database aggiornati.`);
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          cards: updatedCards,
+          logs: logs,
+          message: `${updatedCards.length} carte sincronizzate con CardTrader API e salvate su disco!`
+        }));
+      } catch (err) {
+        console.error('[CardTrader Live Sync] Errore:', err);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Get Full Portfolio & Wants (JSON)
+  if (req.url === '/api/portfolio' && req.method === 'GET') {
+    try {
+      const data = getStoredPortfolio();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        cards: data.cards || [],
+        wants: data.wants || [],
+        lastUpdated: data.lastUpdated || new Date().toLocaleString("it-IT")
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message }));
+    }
+    return;
+  }
+
+  // API: Save Portfolio Cards & Wants (Turso Cloud DB)
+  if ((req.url === '/api/save-portfolio' || req.url === '/api/portfolio') && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(body);
+        const cards = payload.cards || [];
+        const wants = payload.wants || [];
+        const lastUpdated = payload.lastUpdated || new Date().toLocaleString("it-IT");
+
+        await saveAllStores(cards, wants, lastUpdated);
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          count: cards.length,
+          wantsCount: wants.length,
+          lastUpdated: lastUpdated,
+          message: 'Portfolio e Wants sincronizzati con successo su Turso!'
+        }));
+      } catch (err) {
+        console.error('[CardVault Sync] Errore salvataggio:', err);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Export portfolio as CSV dynamically from Turso-backed cache
+  if (req.url === '/api/load-portfolio' && req.method === 'GET') {
+    try {
+      const data = getStoredPortfolio();
+      const content = convertCardsToCsv(data.cards || []);
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(content);
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  // API: Mobile & AI Scanner Routes (/api/scanner/*)
+  if (req.url && (req.url.startsWith('/api/scanner') || req.url.startsWith('/api/arch'))) {
+    const handled = await handleScannerRequest(req, res, {
+      ROOT_DIR,
+      PORT,
+      authConfig,
+      getBearerToken,
+      verifySessionToken,
+      getCardTraderToken: () => CARDTRADER_TOKEN,
+      getJustTcgKey: () => JUSTTCG_API_KEY,
+      fetchYgoProDeck,
+      fetchCardTraderPrice,
+      fetchJustTcgPrice,
+      getAllExpansions,
+      getExpansionBlueprints,
+      getStoredPortfolio,
+      saveAllStores
+    });
+    if (handled) return;
+  }
+
+  // Static File Serving
+  let filePath = path.join(ROOT_DIR, req.url === '/' ? 'index.html' : req.url.split('?')[0]);
+  const ext = path.extname(filePath).toLowerCase();
+
+  fs.stat(filePath, (err, stats) => {
+    if (err || !stats.isFile()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('404 Not Found');
+      return;
+    }
+
+    const contentType = mimeTypes[ext] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate' });
+    fs.createReadStream(filePath).pipe(res);
+  });
+});
+
+async function bootstrap() {
+  await dbClient.initDb();
+  await loadAuthConfig();
+  await hydrateJustTcgUsageFromDb();
+  await hydrateProviderTokensFromDb();
+  await hydratePortfolioFromDb();
+  await hydrateGeminiKeyFromDb();
+  await metaDeckRepository.hydrateFromDb('yugioh');
+
+  server.listen(PORT, '0.0.0.0', () => {
+    const dbUrl = dbClient.getDatabaseUrl();
+    const dbLabel = dbUrl.startsWith('file:') ? 'SQLite locale (file:)' : 'Turso Cloud (libSQL)';
+    console.log('====================================================');
+    console.log(`🚀 CardVault TCG Server attivo su: http://0.0.0.0:${PORT}`);
+    getLanIpAddresses().forEach(ip => console.log(`📱 App Mobile Android (Wi-Fi): http://${ip.address}:${PORT}`));
+    console.log(`🗄️  Database: ${dbLabel} (${portfolioCache.cards.length} carte caricate)`);
+    console.log(`⚡ CardTrader API: ${CARDTRADER_TOKEN ? 'Connessa (Token Attivo)' : 'Non configurata (imposta CARDTRADER_TOKEN)'}`);
+    console.log(`🔐 Sicurezza 2FA: ${authConfig.enabled ? 'Attiva' : 'In attesa di configurazione iniziale'}`);
+    console.log('====================================================');
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('[Bootstrap] Errore fatale avvio server:', err);
+  process.exit(1);
+});
+
+
+
+
+
+
+
+
