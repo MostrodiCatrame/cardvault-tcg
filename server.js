@@ -1935,8 +1935,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // API: Mobile & AI Scanner Routes (/api/scanner/*)
-  if (req.url && (req.url.startsWith('/api/scanner') || req.url.startsWith('/api/arch'))) {
+  // API: Mobile & AI Scanner Routes (/api/scanner/*, /api/arch/*, /api/catalog/*)
+  if (
+    req.url &&
+    (req.url.startsWith('/api/scanner') ||
+      req.url.startsWith('/api/arch') ||
+      req.url.startsWith('/api/catalog'))
+  ) {
     const handled = await handleScannerRequest(req, res, {
       ROOT_DIR,
       PORT,
@@ -1944,7 +1949,9 @@ const server = http.createServer(async (req, res) => {
       getBearerToken,
       verifySessionToken,
       getCardTraderToken: () => CARDTRADER_TOKEN,
-      getJustTcgKey: () => JUSTTCG_API_KEY,
+      getJustTcgKey: () => getJustTcgApiKey(),
+      loadJustTcgUsage,
+      recordJustTcgCall,
       fetchYgoProDeck,
       fetchCardTraderPrice,
       fetchJustTcgPrice,

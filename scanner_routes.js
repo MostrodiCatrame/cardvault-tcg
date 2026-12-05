@@ -8,6 +8,8 @@
  *   - POST /api/scanner/confirm-variant  (Conferma o Annulla (+1 / -1) in UserInventory + salvataggio ROI + badge Set%)
  *   - GET  /api/arch/workspaces          (Lista compartimenti stagni registrati + Feature Flags + KPI Globali)
  *   - GET  /api/arch/inventory           (Inventario 4° livello filtrato per gameId)
+ *   - POST /api/arch/inventory/add       (Inserimento diretto da Ricerca Manuale: upsert 4 livelli + inventario)
+ *   - GET  /api/catalog/search           (Ricerca catalogo leggero server-side, focus Riftbound con cache 30m)
  *   - GET  /api/arch/expansions          (UserExpansionProgress: Base, Full, Master, Playset + costo residuo)
  *   - GET  /api/arch/binder              (Binder View 3x3 + idratazione completa slot espansione + Want List)
  *   - GET  /api/arch/search              (Ricerca avanzata multi-criterio stile Scryfall)
@@ -16,6 +18,7 @@
  */
 
 const fs = require('fs');
+const https = require('https');
 const os = require('os');
 const path = require('path');
 const { URL } = require('url');
@@ -37,6 +40,373 @@ const metaDeckRepository = require('./tcg_architecture/meta_deck_repository');
 let sharedCatalogStore = null;
 let runtimeGeminiApiKey = '';
 let geminiKeyHydrated = false;
+
+const CATALOG_SEARCH_CACHE_TTL_MS = 30 * 60 * 1000;
+const catalogSearchCache = new Map();
+
+function normalizeCanonicalGameId(rawGame) {
+  const g = String(rawGame || 'yugioh').trim().toLowerCase();
+  if (g === 'magic' || g === 'mtg') return 'mtg';
+  if (g === 'pokemon' || g === 'pkm') return 'pokemon';
+  if (g === 'riftbound' || g === 'rft') return 'riftbound';
+  return 'yugioh';
+}
+
+function getCardTraderGameId(gameId) {
+  if (gameId === 'yugioh') return 4;
+  if (gameId === 'pokemon') return 5;
+  if (gameId === 'riftbound') return 22;
+  if (gameId === 'mtg') return 1;
+  return null;
+}
+
+function httpsGetJson(url, headers = {}, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers }, (res) => {
+      let data = '';
+      res.on('data', (chunk) => {
+        data += chunk;
+      });
+      res.on('end', () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const err = new Error(`HTTP ${res.statusCode}`);
+          err.status = res.statusCode;
+          return reject(err);
+        }
+        try {
+          resolve(data ? JSON.parse(data) : {});
+        } catch (e) {
+          reject(new Error('Risposta JSON non valida dal provider esterno'));
+        }
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      const err = new Error('Timeout provider esterno');
+      err.code = 'TIMEOUT';
+      reject(err);
+    });
+  });
+}
+
+function searchLocalCatalogStore(store, gameId, query, limit = 25) {
+  const q = String(query || '').trim().toLowerCase();
+  const concepts = Object.values(store.data.concepts || {}).filter((c) => c.gameId === gameId);
+  const slotsByConcept = new Map();
+  const variantsBySlot = new Map();
+
+  for (const v of Object.values(store.data.variants || {})) {
+    if (v.gameId !== gameId) continue;
+    if (!variantsBySlot.has(v.slotId)) variantsBySlot.set(v.slotId, []);
+    variantsBySlot.get(v.slotId).push(v);
+  }
+
+  for (const s of Object.values(store.data.expansionSlots || {})) {
+    if (s.gameId !== gameId) continue;
+    if (!slotsByConcept.has(s.conceptId)) slotsByConcept.set(s.conceptId, []);
+    slotsByConcept.get(s.conceptId).push(s);
+  }
+
+  const results = [];
+  for (const concept of concepts) {
+    const slots = slotsByConcept.get(concept.conceptId) || [];
+    const localizedVals = Object.values(concept.localizedNames || {}).map((x) => String(x || '').toLowerCase());
+    const nameMatch =
+      !q ||
+      String(concept.canonicalName || '').toLowerCase().includes(q) ||
+      localizedVals.some((n) => n.includes(q));
+
+    const matchingPrints = [];
+    let codeMatch = false;
+
+    for (const slot of slots) {
+      const variants = variantsBySlot.get(slot.slotId) || [];
+      const setCodeLower = String(slot.setCode || '').toLowerCase();
+      const colNumLower = String(slot.collectorNumber || '').toLowerCase();
+      const setNameLower = String(slot.setName || '').toLowerCase();
+      const slotMatches =
+        !q || setCodeLower.includes(q) || colNumLower.includes(q) || setNameLower.includes(q);
+      if (slotMatches && q) codeMatch = true;
+
+      if (variants.length > 0) {
+        for (const v of variants) {
+          const printedCodeLower = String(v.printedCode || '').toLowerCase();
+          if (q && printedCodeLower.includes(q)) codeMatch = true;
+          const finish = v.finish || 'Normale';
+          matchingPrints.push({
+            printKey: v.variantId,
+            gameId,
+            cardName: concept.localizedNames?.it || concept.canonicalName,
+            englishName: concept.canonicalName,
+            setCode: slot.setCode || 'MISC',
+            setName: slot.setName || slot.setCode || 'Unknown Set',
+            collectorNumber: slot.collectorNumber || '001',
+            printedCode: v.printedCode || `${slot.setCode || 'MISC'}-${slot.collectorNumber || '001'}`,
+            printedTotal: store.data.sets?.[slot.setId]?.printedTotal || null,
+            rarity: v.rarity || 'Common',
+            availableFinishes: finish === 'Foil' ? ['Foil', 'Normale'] : ['Normale', 'Foil'],
+            defaultFinish: finish,
+            availableEditions: gameId === 'yugioh' ? ['1st Edition', 'Unlimited', 'Limited Edition'] : ['Standard'],
+            defaultEdition: v.edition || (gameId === 'yugioh' ? '1st Edition' : 'Standard'),
+            imageUrl: concept.imageUrl || '',
+            imageUrlLarge: concept.imageUrlLarge || concept.imageUrl || '',
+            priceEur: Number(v.priceCache?.cmTrend || v.priceCache?.ctTrend || v.priceCache?.marketAvgEur || 0) || null,
+            priceFoilEur: null,
+            externalIds: {
+              ...(v.externalIds || {})
+            }
+          });
+        }
+      } else {
+        matchingPrints.push({
+          printKey: slot.slotId,
+          gameId,
+          cardName: concept.localizedNames?.it || concept.canonicalName,
+          englishName: concept.canonicalName,
+          setCode: slot.setCode || 'MISC',
+          setName: slot.setName || slot.setCode || 'Unknown Set',
+          collectorNumber: slot.collectorNumber || '001',
+          printedCode: `${slot.setCode || 'MISC'}-${slot.collectorNumber || '001'}`,
+          printedTotal: store.data.sets?.[slot.setId]?.printedTotal || null,
+          rarity: 'Common',
+          availableFinishes: ['Normale', 'Foil'],
+          defaultFinish: 'Normale',
+          availableEditions: gameId === 'yugioh' ? ['1st Edition', 'Unlimited', 'Limited Edition'] : ['Standard'],
+          defaultEdition: gameId === 'yugioh' ? '1st Edition' : 'Standard',
+          imageUrl: concept.imageUrl || '',
+          imageUrlLarge: concept.imageUrlLarge || concept.imageUrl || '',
+          priceEur: Number(slot.minSlotPriceEur || 0) || null,
+          priceFoilEur: null,
+          externalIds: {}
+        });
+      }
+    }
+
+    if (nameMatch || codeMatch) {
+      results.push({
+        id: concept.conceptId,
+        gameId,
+        name: concept.localizedNames?.it || concept.canonicalName,
+        englishName: concept.canonicalName,
+        subtitle: [concept.cardType, concept.attribute].filter(Boolean).join(' • ') || gameId.toUpperCase(),
+        imageUrl: concept.imageUrl || '',
+        imageUrlLarge: concept.imageUrlLarge || concept.imageUrl || '',
+        passcode: concept.passcode || null,
+        cardType: concept.cardType || '',
+        attribute: concept.attribute || '',
+        hp: concept.hp ?? null,
+        oracleText: concept.oracleText || '',
+        prints: matchingPrints,
+        printsFetchRef: null,
+        source: 'backend_catalog'
+      });
+      if (results.length >= limit) break;
+    }
+  }
+
+  return results;
+}
+
+async function searchJustTcgCatalog(ctx, gameId, query, limit = 25) {
+  const key = typeof ctx.getJustTcgKey === 'function' ? ctx.getJustTcgKey() : '';
+  if (!key) return { items: [], skipped: 'NO_KEY' };
+
+  if (typeof ctx.loadJustTcgUsage === 'function') {
+    const usage = ctx.loadJustTcgUsage();
+    if (usage && usage.count >= usage.monthlyLimit) {
+      return { items: [], skipped: 'QUOTA_EXCEEDED' };
+    }
+  }
+
+  if (typeof ctx.recordJustTcgCall === 'function') {
+    ctx.recordJustTcgCall();
+  }
+
+  const url = `https://api.justtcg.com/v1/cards?q=${encodeURIComponent(query)}&game=${encodeURIComponent(gameId)}`;
+  const json = await httpsGetJson(url, {
+    'x-api-key': key,
+    'User-Agent': 'CardVault-TCG/2.0'
+  });
+
+  const rows = Array.isArray(json?.data) ? json.data : [];
+  const grouped = new Map();
+
+  for (const item of rows) {
+    const englishName = String(item.name || '').trim();
+    if (!englishName) continue;
+    const groupKey = englishName.toLowerCase();
+
+    const setName = String(item.set_name || item.set || 'Riftbound').trim();
+    const setCodeRaw = String(item.set_code || item.set || setName.replace(/[^A-Za-z0-9]/g, '').slice(0, 4) || 'RFT').toUpperCase();
+    const collectorNumber = String(item.number || '001').trim();
+    const printedCode = collectorNumber.includes('-') ? collectorNumber.toUpperCase() : `${setCodeRaw}-${collectorNumber}`;
+    const rarity = String(item.rarity || 'Common').trim();
+
+    const variants = Array.isArray(item.variants) ? item.variants : [];
+    let normalPriceUsd = null;
+    let foilPriceUsd = null;
+    const finishSet = new Set();
+
+    for (const v of variants) {
+      const printing = String(v.printing || '').toLowerCase();
+      const p = Number(v.price || v.avgPrice || 0);
+      if (printing.includes('foil')) {
+        finishSet.add('Foil');
+        if (p > 0 && (foilPriceUsd === null || p < foilPriceUsd)) foilPriceUsd = p;
+      } else {
+        finishSet.add('Normale');
+        if (p > 0 && (normalPriceUsd === null || p < normalPriceUsd)) normalPriceUsd = p;
+      }
+    }
+
+    const availableFinishes = finishSet.size > 0 ? Array.from(finishSet) : ['Normale', 'Foil'];
+    const img = item.image_url || item.imageUrl || item.image || '';
+
+    const printObj = {
+      printKey: `justtcg__${item.id || `${setCodeRaw}_${collectorNumber}_${rarity}`}`,
+      gameId,
+      cardName: englishName,
+      englishName,
+      setCode: setCodeRaw,
+      setName,
+      collectorNumber,
+      printedCode,
+      printedTotal: null,
+      rarity,
+      availableFinishes,
+      defaultFinish: availableFinishes[0] || 'Normale',
+      availableEditions: ['Standard'],
+      defaultEdition: 'Standard',
+      imageUrl: img,
+      imageUrlLarge: img,
+      priceEur: normalPriceUsd ? Number((normalPriceUsd * 0.92).toFixed(2)) : null,
+      priceFoilEur: foilPriceUsd ? Number((foilPriceUsd * 0.92).toFixed(2)) : null,
+      externalIds: {
+        tcgId: item.id ? String(item.id) : undefined
+      }
+    };
+
+    if (!grouped.has(groupKey)) {
+      grouped.set(groupKey, {
+        id: `justtcg__${item.id || groupKey}`,
+        gameId,
+        name: englishName,
+        englishName,
+        subtitle: [item.type || item.card_type, rarity].filter(Boolean).join(' • ') || 'Riftbound',
+        imageUrl: img,
+        imageUrlLarge: img,
+        passcode: null,
+        cardType: item.type || item.card_type || '',
+        attribute: item.domain || item.color || '',
+        hp: null,
+        oracleText: item.text || item.description || '',
+        prints: [printObj],
+        printsFetchRef: null,
+        source: 'backend_catalog'
+      });
+    } else {
+      const existing = grouped.get(groupKey);
+      if (!existing.imageUrl && img) {
+        existing.imageUrl = img;
+        existing.imageUrlLarge = img;
+      }
+      existing.prints.push(printObj);
+    }
+
+    if (grouped.size >= limit) break;
+  }
+
+  return { items: Array.from(grouped.values()), skipped: null };
+}
+
+async function searchCardTraderCatalog(ctx, gameId, query, limit = 25) {
+  const token = typeof ctx.getCardTraderToken === 'function' ? ctx.getCardTraderToken() : '';
+  const ctGameId = getCardTraderGameId(gameId);
+  if (!token || !ctGameId || typeof ctx.getAllExpansions !== 'function' || typeof ctx.getExpansionBlueprints !== 'function') {
+    return { items: [], skipped: 'NO_TOKEN' };
+  }
+
+  const q = String(query || '').trim().toLowerCase();
+  const expansions = await ctx.getAllExpansions();
+  const gameExpansions = (Array.isArray(expansions) ? expansions : []).filter((e) => e.game_id === ctGameId);
+  const grouped = new Map();
+
+  for (const exp of gameExpansions.slice(0, 12)) {
+    const blueprints = await ctx.getExpansionBlueprints(exp.id);
+    const setCode = String(exp.code || exp.name || 'RFT').replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase();
+    for (const bp of blueprints || []) {
+      const name = String(bp.name || '').trim();
+      const version = String(bp.version || '').trim();
+      const fixed = bp.fixed_properties || {};
+      const colNum = String(fixed.collector_number || fixed.number || bp.id || '001');
+      const matches =
+        !q ||
+        name.toLowerCase().includes(q) ||
+        version.toLowerCase().includes(q) ||
+        colNum.toLowerCase().includes(q) ||
+        setCode.toLowerCase().includes(q);
+      if (!matches) continue;
+
+      let img = '';
+      if (bp.image?.url) {
+        img = bp.image.url.startsWith('/') ? `https://www.cardtrader.com${bp.image.url}` : bp.image.url;
+      }
+      const rarity = String(fixed.rarity || version || 'Common');
+      const printObj = {
+        printKey: `ct_bp_${bp.id}`,
+        gameId,
+        cardName: name,
+        englishName: name,
+        setCode,
+        setName: exp.name || setCode,
+        collectorNumber: colNum,
+        printedCode: `${setCode}-${colNum}`,
+        printedTotal: null,
+        rarity,
+        availableFinishes: ['Normale', 'Foil'],
+        defaultFinish: 'Normale',
+        availableEditions: ['Standard'],
+        defaultEdition: 'Standard',
+        imageUrl: img,
+        imageUrlLarge: img,
+        priceEur: null,
+        priceFoilEur: null,
+        externalIds: {
+          cardtraderBlueprintId: bp.id
+        }
+      };
+
+      const groupKey = name.toLowerCase();
+      if (!grouped.has(groupKey)) {
+        grouped.set(groupKey, {
+          id: `ct__${bp.id}`,
+          gameId,
+          name,
+          englishName: name,
+          subtitle: `${exp.name || 'Riftbound'} • ${rarity}`,
+          imageUrl: img,
+          imageUrlLarge: img,
+          passcode: null,
+          cardType: '',
+          attribute: '',
+          hp: null,
+          oracleText: '',
+          prints: [printObj],
+          printsFetchRef: null,
+          source: 'backend_catalog'
+        });
+      } else {
+        grouped.get(groupKey).prints.push(printObj);
+      }
+
+      if (grouped.size >= limit) break;
+    }
+    if (grouped.size >= limit) break;
+  }
+
+  return { items: Array.from(grouped.values()), skipped: null };
+}
 
 async function getStore(ctx) {
   if (!sharedCatalogStore) {
@@ -176,7 +546,11 @@ async function handleScannerRequest(req, res, ctx) {
   const parsedUrl = new URL(req.url, `http://localhost:${ctx.PORT || 3000}`);
   const urlPath = parsedUrl.pathname;
 
-  if (!urlPath.startsWith('/api/scanner') && !urlPath.startsWith('/api/arch')) {
+  if (
+    !urlPath.startsWith('/api/scanner') &&
+    !urlPath.startsWith('/api/arch') &&
+    !urlPath.startsWith('/api/catalog')
+  ) {
     return false;
   }
 
@@ -247,6 +621,212 @@ async function handleScannerRequest(req, res, ctx) {
       totalCopies: items.reduce((s, i) => s + i.quantity, 0),
       items
     });
+    return true;
+  }
+
+  // 2b. Inserimento Diretto Inventario da Ricerca Manuale (Upsert 4 Livelli + UserInventory + Legacy Sync)
+  if (urlPath === '/api/arch/inventory/add' && req.method === 'POST') {
+    if (!checkWriteAuth()) {
+      sendJson(res, 401, {
+        success: false,
+        error: 'Sessione 2FA richiesta per salvare in inventario. Effettua il login nella scheda Config.'
+      });
+      return true;
+    }
+
+    try {
+      const payload = await readJsonBody(req);
+      const gameId = normalizeCanonicalGameId(payload.gameId || payload.game);
+      const name = String(payload.name || payload.englishName || '').trim();
+      const englishName = String(payload.englishName || payload.name || '').trim();
+      const deltaQty = Math.max(1, parseInt(payload.deltaQty ?? payload.quantity ?? 1, 10) || 1);
+
+      if (!name) {
+        sendJson(res, 400, { success: false, error: 'Nome carta obbligatorio (name / englishName).' });
+        return true;
+      }
+
+      const defaultEdition = gameId === 'yugioh' ? '1st Edition' : 'Standard';
+      const language = String(payload.language || 'Italiano (ITA)').trim() || 'Italiano (ITA)';
+      const languageIso = String(payload.languageIso || (/en/i.test(language) ? 'en' : 'it')).trim().toLowerCase();
+
+      const expansionCode = String(payload.expansionCode || 'MISC').trim().toUpperCase() || 'MISC';
+      const collectorNumber = String(payload.collectorNumber || '001').trim() || '001';
+      const code = String(payload.code || `${expansionCode}-${collectorNumber}`).trim().toUpperCase();
+
+      const up = store.upsertCatalogChain({
+        game: gameId,
+        gameId,
+        name,
+        englishName,
+        expansionCode,
+        expansion: String(payload.expansion || expansionCode).trim(),
+        collectorNumber,
+        code,
+        rarity: String(payload.rarity || 'Common').trim() || 'Common',
+        finish: payload.finish ? String(payload.finish).trim() : undefined,
+        edition: String(payload.edition || defaultEdition).trim() || defaultEdition,
+        language,
+        languageIso,
+        passcode: payload.passcode || null,
+        printedTotal: payload.printedTotal !== undefined && payload.printedTotal !== null ? Number(payload.printedTotal) : null,
+        imageUrl: payload.imageUrl || '',
+        imageUrlLarge: payload.imageUrlLarge || payload.imageUrl || '',
+        cardType: payload.cardType || '',
+        attribute: payload.attribute || '',
+        hp: payload.hp !== undefined && payload.hp !== null ? Number(payload.hp) : undefined,
+        oracleText: payload.oracleText || '',
+        cmMin: Number(payload.cmMin) || 0,
+        cmTrend: Number(payload.cmTrend) || 0,
+        ctMin: Number(payload.ctMin) || 0,
+        ctTrend: Number(payload.ctTrend) || 0,
+        ebTrend: Number(payload.ebTrend) || 0,
+        ygoprodeckUrl: payload.ygoprodeckUrl || '',
+        blueprintId: payload.blueprintId || null,
+        cardTraderUrl: payload.cardTraderUrl || ''
+      });
+
+      const commitRes = store.addOrUpdateInventory({
+        variantId: up.variant.variantId,
+        language,
+        deltaQty,
+        roiSignature: null
+      });
+      await store.flushSave();
+
+      await syncVariantToLegacyStores(
+        ctx,
+        {
+          ...up.variant,
+          name: up.concept.localizedNames?.it || up.concept.canonicalName,
+          englishName: up.concept.canonicalName,
+          expansion: up.slot.setName,
+          imageUrl: up.concept.imageUrl,
+          imageUrlLarge: up.concept.imageUrlLarge
+        },
+        language,
+        deltaQty
+      );
+
+      sendJson(res, 200, {
+        success: true,
+        variantId: up.variant.variantId,
+        ...commitRes
+      });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  // 2c. Ricerca Catalogo Server-Side (/api/catalog/search, focus Riftbound con cache 30 min)
+  if (urlPath === '/api/catalog/search' && req.method === 'GET') {
+    try {
+      const gameId = normalizeCanonicalGameId(
+        parsedUrl.searchParams.get('game') || parsedUrl.searchParams.get('gameId') || 'riftbound'
+      );
+      const q = String(parsedUrl.searchParams.get('q') || '').trim();
+      const limit = Math.min(50, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '25', 10) || 25));
+
+      if (!q || q.length < 2) {
+        sendJson(res, 200, {
+          success: true,
+          gameId,
+          query: q,
+          source: 'local',
+          results: [],
+          total: 0
+        });
+        return true;
+      }
+
+      const cacheKey = `${gameId}::${q.toLowerCase()}::${limit}`;
+      const cached = catalogSearchCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        sendJson(res, 200, {
+          ...cached.payload,
+          cached: true
+        });
+        return true;
+      }
+
+      // 1. Ricerca locale immediata nel 4-level store (0ms)
+      const localResults = searchLocalCatalogStore(store, gameId, q, limit);
+      const mergedByKey = new Map();
+      for (const card of localResults) {
+        mergedByKey.set(String(card.englishName || card.name).toLowerCase(), card);
+      }
+
+      let sourceUsed = localResults.length > 0 ? 'local_store' : 'empty';
+      let warning = null;
+
+      // 2. Arricchimento esterno per Riftbound (JustTCG -> fallback CardTrader blueprints)
+      if (gameId === 'riftbound' && mergedByKey.size < limit) {
+        let fetchedExternal = false;
+        try {
+          const jt = await searchJustTcgCatalog(ctx, gameId, q, limit);
+          if (jt.items.length > 0) {
+            fetchedExternal = true;
+            sourceUsed = localResults.length > 0 ? 'local+justtcg' : 'justtcg';
+            for (const item of jt.items) {
+              const key = String(item.englishName || item.name).toLowerCase();
+              if (!mergedByKey.has(key)) {
+                mergedByKey.set(key, item);
+              } else {
+                const existing = mergedByKey.get(key);
+                const existingCodes = new Set((existing.prints || []).map((p) => p.printedCode));
+                for (const p of item.prints || []) {
+                  if (!existingCodes.has(p.printedCode)) {
+                    existing.prints.push(p);
+                  }
+                }
+              }
+            }
+          } else if (jt.skipped === 'QUOTA_EXCEEDED') {
+            warning = 'Quota mensile JustTCG esaurita.';
+          }
+        } catch (err) {
+          warning = `JustTCG non disponibile (${err.status || err.code || err.message})`;
+        }
+
+        if (!fetchedExternal && mergedByKey.size < limit) {
+          try {
+            const ct = await searchCardTraderCatalog(ctx, gameId, q, limit);
+            if (ct.items.length > 0) {
+              sourceUsed = localResults.length > 0 ? 'local+cardtrader' : 'cardtrader';
+              for (const item of ct.items) {
+                const key = String(item.englishName || item.name).toLowerCase();
+                if (!mergedByKey.has(key)) {
+                  mergedByKey.set(key, item);
+                }
+              }
+            }
+          } catch (err) {
+            warning = warning || `CardTrader non disponibile (${err.status || err.message})`;
+          }
+        }
+      }
+
+      const finalResults = Array.from(mergedByKey.values()).slice(0, limit);
+      const responsePayload = {
+        success: true,
+        gameId,
+        query: q,
+        source: sourceUsed,
+        results: finalResults,
+        total: finalResults.length,
+        ...(warning ? { warning } : {})
+      };
+
+      catalogSearchCache.set(cacheKey, {
+        expiresAt: Date.now() + CATALOG_SEARCH_CACHE_TTL_MS,
+        payload: responsePayload
+      });
+
+      sendJson(res, 200, responsePayload);
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
     return true;
   }
 
