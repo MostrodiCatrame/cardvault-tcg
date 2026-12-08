@@ -89,7 +89,7 @@ function stripDataUrlPrefix(b64) {
   return { mimeType: 'image/jpeg', data: raw.replace(/\s+/g, '') };
 }
 
-function postGeminiGenerateContent({ apiKey, model, body, timeoutMs = 25000 }) {
+function postGeminiGenerateContent({ apiKey, model, body, timeoutMs = 30000 }) {
   const payloadStr = JSON.stringify(body);
   const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
@@ -547,12 +547,22 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
   let responseJson = null;
   let modelUsed = GEMINI_MODEL;
   let lastModelErr = null;
+  const chainStartMs = Date.now();
   for (const entry of GEMINI_MODEL_CHAIN) {
+    const modelBody = /^gemini-3/i.test(entry.model)
+      ? {
+          ...requestBody,
+          generationConfig: {
+            ...requestBody.generationConfig,
+            thinkingConfig: { thinkingLevel: 'low' }
+          }
+        }
+      : requestBody;
     try {
       responseJson = await postGeminiGenerateContent({
         apiKey: resolvedApiKey,
         model: entry.model,
-        body: requestBody
+        body: modelBody
       });
       modelUsed = entry.model;
       break;
@@ -563,6 +573,9 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
       }
       if (err?.errorCode === 'GEMINI_RATE_LIMIT') {
         await sleep(250);
+        continue;
+      }
+      if (err?.errorCode === 'GEMINI_TIMEOUT' && Date.now() - chainStartMs < 45000) {
         continue;
       }
       throw err;
