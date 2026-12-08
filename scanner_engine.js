@@ -12,12 +12,16 @@ const { GoogleGenAI } = require('@google/genai');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
 
-// Catena ordinata per velocità, accuratezza OCR e resilienza anti-503
-const GEMINI_MODEL_CHAIN = [
-  { model: 'gemini-3.8-flash', thinkingLevel: 'minimal' },
-  { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
-  { model: 'gemini-4-argon', thinkingLevel: 'low' }
+// Catena ordinata per velocità, accuratezza OCR e resilienza anti-503 / fallback modelli attivi
+const ENV_GEMINI_MODEL = String(process.env.GEMINI_MODEL || '').trim();
+const RAW_MODEL_CHAIN = [
+  ...(ENV_GEMINI_MODEL ? [{ model: ENV_GEMINI_MODEL }] : []),
+  { model: 'gemini-2.5-flash' },
+  { model: 'gemini-2.5-flash-lite' }
 ];
+const GEMINI_MODEL_CHAIN = RAW_MODEL_CHAIN.filter(
+  (entry, idx, arr) => arr.findIndex((x) => x.model === entry.model) === idx
+);
 
 const GEMINI_MODEL = GEMINI_MODEL_CHAIN[0].model;
 
@@ -74,6 +78,16 @@ const OCR_SYSTEM_INSTRUCTION =
   'NEVER invent, guess, or hallucinate illegible digits or letters: if any part of setCode, collectorNumber, or passcode is blurry, glinting, or unreadable, leave that part empty and set confidence to "low" (or "medium" if only minor uncertainty). ' +
   'Always separate cardName, setCode, collectorNumber, language, and confidence cleanly.';
 
+function isAuthGeminiError(err) {
+  const status = Number(err?.status || err?.code || 0);
+  const msg = String(err?.message || '');
+  return (
+    status === 401 ||
+    status === 403 ||
+    /api.?key.?not.?valid|invalid.?api.?key|permission.?denied|unauthenticated/i.test(msg)
+  );
+}
+
 function isTransientGeminiError(err) {
   const status = Number(err?.status || err?.code || 0);
   const msg = String(err?.message || '');
@@ -92,23 +106,30 @@ async function createFastInteractionWithFallback(ai, basePayload) {
   let lastErr = null;
   for (const entry of GEMINI_MODEL_CHAIN) {
     try {
+      const generationConfig = { temperature: 0 };
+      if (entry.thinkingLevel) {
+        generationConfig.thinking_level = entry.thinkingLevel;
+      }
       const response = await ai.interactions.create({
         ...basePayload,
         model: entry.model,
-        generation_config: {
-          thinking_level: entry.thinkingLevel,
-          temperature: 0
-        }
+        generation_config: generationConfig
       });
       return { response, modelUsed: entry.model };
     } catch (err) {
       lastErr = err;
-      if (!isTransientGeminiError(err)) throw err;
-      await sleep(220);
+      if (isAuthGeminiError(err)) throw err;
+      if (isTransientGeminiError(err)) {
+        await sleep(220);
+      }
     }
   }
+  const reason = String(lastErr?.message || 'Errore sconosciuto chiamando Gemini API').trim();
+  const isBusy = isTransientGeminiError(lastErr);
   const finalErr = new Error(
-    'Servizio Vision temporaneamente sovraccarico (503). Riprova tra un secondo o usa il pulsante Codice.'
+    isBusy
+      ? `Servizio Vision temporaneamente sovraccarico (503): ${reason}`
+      : `Errore chiamata Gemini Vision: ${reason}`
   );
   finalErr.cause = lastErr;
   throw finalErr;
@@ -480,13 +501,21 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
     }
   });
 
-  const rawText = response.output_text || '{}';
+  const rawText = String(response.output_text || '{}').trim();
+  const cleanedText = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
   let rawScan;
   try {
-    rawScan = JSON.parse(rawText);
+    rawScan = JSON.parse(cleanedText);
   } catch (e) {
-    const m = rawText.match(/\{[\s\S]*\}/);
-    rawScan = m ? JSON.parse(m[0]) : null;
+    const m = cleanedText.match(/\{[\s\S]*\}/);
+    if (m) {
+      rawScan = JSON.parse(m[0]);
+    } else {
+      throw new Error(`Risposta OCR non in formato JSON valido: ${e.message}`);
+    }
   }
 
   if (!rawScan || rawScan.ok === false) {

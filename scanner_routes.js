@@ -1069,7 +1069,12 @@ async function handleScannerRequest(req, res, ctx) {
       const activeGameId = payload.gameId || 'yugioh';
 
       if (!imageBase64) {
-        sendJson(res, 400, { success: false, error: 'Immagine carta mancante.' });
+        sendJson(res, 400, {
+          success: false,
+          code: 'IMAGE_MISSING',
+          error: 'Immagine carta mancante.',
+          details: 'Campo imageBase64/frontBase64 assente o vuoto nel body JSON.'
+        });
         return true;
       }
 
@@ -1130,11 +1135,16 @@ async function handleScannerRequest(req, res, ctx) {
       });
     } catch (err) {
       const isMissingKey = String(err.message || '').startsWith('GEMINI_KEY_MISSING');
-      const isBusy = /503|congestionat/i.test(String(err.message || ''));
+      const isBusy = /503|congestionat|sovraccaric/i.test(String(err.message || ''));
+      const technicalDetails =
+        err?.cause?.message && err.cause.message !== err.message
+          ? `${err.message} (${err.cause.message})`
+          : err?.message || 'Errore sconosciuto';
       sendJson(res, isMissingKey ? 400 : isBusy ? 503 : 500, {
         success: false,
         code: isMissingKey ? 'GEMINI_KEY_MISSING' : isBusy ? 'AI_BUSY' : 'SCAN_ERROR',
-        error: err.message
+        error: err.message || 'OCR non riuscito',
+        details: technicalDetails
       });
     }
     return true;
