@@ -17,7 +17,7 @@ const { inferFinishFromRarity } = require('./tcg_architecture/four_level_store')
 
 const envGeminiModel = String(process.env.GEMINI_MODEL || '').trim();
 const GEMINI_MODEL = envGeminiModel && envGeminiModel !== 'gemini-2.5-flash' ? envGeminiModel : 'gemini-3.1-flash-lite';
-const GEMINI_FALLBACK_MODEL = GEMINI_MODEL === 'gemini-3.8-flash' ? 'gemini-3.1-flash-lite' : 'gemini-3.8-flash';
+const GEMINI_FALLBACK_MODEL = GEMINI_MODEL === 'gemini-3.5-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-3.5-flash-lite';
 const GEMINI_MODEL_CHAIN = Array.from(new Set([GEMINI_MODEL, GEMINI_FALLBACK_MODEL]))
   .slice(0, 2)
   .map((model) => ({ model }));
@@ -211,20 +211,19 @@ function buildGeminiPrompts(promptGameId) {
 
   const systemInstruction =
     'You are a high-precision Trading Card Game (TCG) OCR engine tolerant to glare, foil reflections, and slight tilt. ' +
-    'Extract ONLY what is visibly printed on the card(s). Ignore lore/effect body text. ' +
+    'Read ONLY the single main, largest, most central card in the frame; ignore any secondary, partial, or background cards and ignore lore/effect body text. ' +
     'CRITICAL CHARACTER DISAMBIGUATION for setCode and collectorNumber: ' +
     'never confuse visually similar characters: 0 vs O vs 8 vs B, 1 vs I vs L, 5 vs S, 2 vs Z. ' +
     'Carefully inspect glyph geometry (0 is narrow oval, O is round, 8 has two closed loops, B has a straight left stem; ' +
     '1 has top flag/base serif, I is a straight bar, L has bottom horizontal bar; 5 has flat top bar, S is curved; 2 has curved top + flat base, Z has sharp diagonal). ' +
     'Never hallucinate unreadable characters: if glare hides part of a code, leave that part empty and set confidence to "low" or "medium". ' +
-    'If 1 to 3 cards are visible in the same photo, return all of them in the "cards" array ordered left-to-right / top-to-bottom. ' +
     'Return STRICT JSON only matching: ' +
     '{ "cards": [{ "cardName": "", "englishName": "", "setCode": "", "collectorNumber": "", "language": "", "edition": "", "confidence": "high|medium|low" }] }.';
 
   const userPrompt =
     `Active gameId: "${promptGameId}". ${gameHints[promptGameId] || ''} ` +
-    'Extract 1-3 visible cards into JSON: ' +
-    '{ "cards": [{ "cardName": "exact printed title (e.g. SCARAFAGGIO BRANCOACCIAIO)", "englishName": "official English TCG name (e.g. Steelswarm Roach)", "setCode": "set prefix only, e.g. LDS2, M21, SV04", "collectorNumber": "e.g. IT001, 042, 123/198", "language": "it|en|ja|de|fr|es|pt|ko", "edition": "1st Edition|Unlimited|Limited Edition|Standard", "confidence": "high|medium|low" }] }.';
+    'Extract ONLY the main largest central card in the frame into JSON: ' +
+    '{ "cards": [{ "cardName": "exact printed title on the card (e.g. A BAO A QU, L\'OMBRA SENZA LUCE)", "englishName": "official English TCG name (e.g. A Bao A Qu, the Lightless Shadow)", "setCode": "set prefix only, e.g. SUDA, LDS2, M21, SV04", "collectorNumber": "e.g. IT049, IT001, 042, 123/198", "language": "it|en|ja|de|fr|es|pt|ko", "edition": "1st Edition|Unlimited|Limited Edition|Standard", "confidence": "high|medium|low" }] }.';
 
   return { systemInstruction, userPrompt };
 }
@@ -703,35 +702,63 @@ function scheduleAsyncCardTraderEnrichment(variantsToRefresh, langLabel, catalog
 }
 
 async function findYgoCardByName(searchTerm, languageParam = '') {
-  if (!searchTerm) return null;
+  const cleanTerm = String(searchTerm || '').trim();
+  if (!cleanTerm) return null;
   const langQuery = languageParam ? `language=${encodeURIComponent(languageParam)}&` : '';
 
-  if (!languageParam) {
-    const byName = await fetchHttpsJsonCached(
-      `https://db.ygoprodeck.com/api/v7/cardinfo.php?name=${encodeURIComponent(searchTerm)}`
+  const tryFname = async (term) => {
+    const q = String(term || '').trim();
+    if (!q || q.length < 3) return null;
+    const res = await fetchHttpsJsonCached(
+      `https://db.ygoprodeck.com/api/v7/cardinfo.php?${langQuery}fname=${encodeURIComponent(q)}`
     );
-    if (byName?.data?.[0]) return byName.data[0];
+    if (res?.data?.[0]) {
+      return res.data.find((c) => namesMatchFuzzy(cleanTerm, c.name)) || res.data[0];
+    }
+    return null;
+  };
+
+  // 1. Ricerca diretta con fname=...
+  const directMatch = await tryFname(cleanTerm);
+  if (directMatch) return directMatch;
+
+  // 2. Match parziale se il nome contiene virgole o apostrofi
+  if (/[,''’`"]/.test(cleanTerm)) {
+    const partialCandidates = [];
+    if (cleanTerm.includes(',')) {
+      const beforeComma = cleanTerm.split(',')[0].trim();
+      if (beforeComma.length >= 3) partialCandidates.push(beforeComma);
+    }
+    const strippedPunct = cleanTerm.replace(/[,''’`"]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (strippedPunct && strippedPunct !== cleanTerm) {
+      partialCandidates.push(strippedPunct);
+    }
+    const noApostropheChunks = cleanTerm
+      .split(/[,''’`"]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 4)
+      .sort((a, b) => b.length - a.length);
+    for (const chunk of noApostropheChunks) {
+      if (!partialCandidates.includes(chunk)) partialCandidates.push(chunk);
+    }
+
+    for (const partial of partialCandidates) {
+      const partialMatch = await tryFname(partial);
+      if (partialMatch) return partialMatch;
+    }
   }
 
-  const fuzzyFull = await fetchHttpsJsonCached(
-    `https://db.ygoprodeck.com/api/v7/cardinfo.php?${langQuery}fname=${encodeURIComponent(searchTerm)}`
-  );
-  if (fuzzyFull?.data?.[0]) {
-    return fuzzyFull.data.find((c) => namesMatchFuzzy(searchTerm, c.name)) || fuzzyFull.data[0];
-  }
-
-  const longestToken = searchTerm
+  // 3. Fallback sul token più lungo
+  const longestToken = cleanTerm
+    .replace(/[,''’`"]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 3)
     .sort((a, b) => b.length - a.length)[0];
-  if (longestToken && longestToken.toLowerCase() !== searchTerm.toLowerCase()) {
-    const fuzzyToken = await fetchHttpsJsonCached(
-      `https://db.ygoprodeck.com/api/v7/cardinfo.php?${langQuery}fname=${encodeURIComponent(longestToken)}`
-    );
-    if (fuzzyToken?.data?.[0]) {
-      return fuzzyToken.data.find((c) => namesMatchFuzzy(searchTerm, c.name)) || fuzzyToken.data[0];
-    }
+  if (longestToken && longestToken.toLowerCase() !== cleanTerm.toLowerCase()) {
+    const tokenMatch = await tryFname(longestToken);
+    if (tokenMatch) return tokenMatch;
   }
+
   return null;
 }
 
@@ -770,17 +797,25 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       );
       if (byId?.data?.[0]) ygoCard = byId.data[0];
     }
-    for (const candidateName of searchNames) {
-      if (ygoCard) break;
-      ygoCard = await findYgoCardByName(candidateName);
+
+    const englishQuery = String(extracted.canonicalEnglishName || '').trim();
+    const printedQuery = String(extracted.printedName || '').trim();
+
+    // a) englishName su cardinfo.php?fname=... (+ match parziale se virgole/apostrofi)
+    if (!ygoCard && englishQuery) {
+      ygoCard = await findYgoCardByName(englishQuery);
     }
-    if (!ygoCard && langIso !== 'en') {
-      const localizedQueryName = extracted.printedName || ocrName;
-      if (localizedQueryName) {
-        const ygoLang = ['it', 'fr', 'de', 'pt'].includes(langIso) ? langIso : 'it';
-        ygoCard = await findYgoCardByName(localizedQueryName, ygoLang);
-        if (ygoCard) foundViaLocalized = true;
-      }
+
+    // b) cardName con cardinfo.php?language=it&fname=... (o lingua rilevata)
+    if (!ygoCard && printedQuery) {
+      const ygoLang = ['it', 'fr', 'de', 'pt'].includes(langIso) ? langIso : 'it';
+      ygoCard = await findYgoCardByName(printedQuery, ygoLang);
+      if (ygoCard) foundViaLocalized = true;
+    }
+
+    // c) cardName senza filtro lingua
+    if (!ygoCard && printedQuery && printedQuery.toLowerCase() !== englishQuery.toLowerCase()) {
+      ygoCard = await findYgoCardByName(printedQuery);
     }
 
     if (ygoCard) {
@@ -792,8 +827,17 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       const mod = registry.getModule('yugioh');
       const baseCmPrice = Number(ygoCard.card_prices?.[0]?.cardmarket_price) || 0;
 
-      let targetSets = ygoCard.card_sets || [];
-      if (extracted.setCode && targetSets.length > 0) {
+      let targetSets = Array.isArray(ygoCard.card_sets) ? ygoCard.card_sets : [];
+      if (targetSets.length === 0) {
+        const fallbackSet = extracted.setCode || 'YGO';
+        const fallbackNum = extracted.collectorNumber || '000';
+        targetSets = [{
+          set_name: fallbackSet,
+          set_code: `${fallbackSet}-${langIso.toUpperCase()}${fallbackNum}`,
+          set_rarity: 'Common',
+          set_price: String(baseCmPrice || 0)
+        }];
+      } else if (extracted.setCode) {
         const exactSetMatches = targetSets.filter((cs) => {
           const p = mod.expansionPolicy.parseSetCode(cs.set_code || '');
           const numMatch =
