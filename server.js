@@ -637,6 +637,11 @@ let portfolioCache = {
   lastUpdated: new Date().toLocaleString("it-IT"),
   lastUpdatedIso: new Date().toISOString()
 };
+let tursoBootHydrated = false;
+
+function isTursoConfigured() {
+  return Boolean((process.env.TURSO_DATABASE_URL || '').trim());
+}
 
 async function hydrateProviderTokensFromDb() {
   try {
@@ -655,27 +660,51 @@ async function hydrateProviderTokensFromDb() {
   } catch (e) {}
 }
 
-async function hydratePortfolioFromDb() {
+async function loadStateFromTurso() {
   const isoNow = new Date().toISOString();
   try {
     const fromDb = await dbClient.loadPortfolio();
-    if (fromDb) {
-      (fromDb.cards || []).forEach(c => { if (!c.updatedAt) c.updatedAt = isoNow; });
-      (fromDb.wants || []).forEach(w => { if (!w.updatedAt) w.updatedAt = isoNow; });
+    const tursoCards = Array.isArray(fromDb?.cards) ? fromDb.cards : [];
+    const tursoWants = Array.isArray(fromDb?.wants) ? fromDb.wants : [];
+
+    if (tursoCards.length > 0) {
+      tursoCards.forEach(c => { if (!c.updatedAt) c.updatedAt = isoNow; });
+      tursoWants.forEach(w => { if (!w.updatedAt) w.updatedAt = isoNow; });
       portfolioCache = {
-        cards: fromDb.cards || [],
-        wants: fromDb.wants || [],
+        cards: tursoCards,
+        wants: tursoWants,
+        version: Number(fromDb?.version) || Date.now(),
+        lastUpdated: fromDb?.lastUpdated || new Date().toLocaleString("it-IT"),
+        lastUpdatedIso: fromDb?.lastUpdatedIso || isoNow
+      };
+      tursoBootHydrated = true;
+      console.log(`[Turso Boot] Caricate ${tursoCards.length} carte da Turso`);
+      return portfolioCache;
+    }
+
+    // Lettura da Turso riuscita, ma DB cloud vuoto (0 carte)
+    tursoBootHydrated = true;
+    if (fromDb && tursoWants.length > 0) {
+      tursoWants.forEach(w => { if (!w.updatedAt) w.updatedAt = isoNow; });
+      portfolioCache = {
+        cards: [],
+        wants: tursoWants,
         version: Number(fromDb.version) || Date.now(),
         lastUpdated: fromDb.lastUpdated || new Date().toLocaleString("it-IT"),
         lastUpdatedIso: fromDb.lastUpdatedIso || isoNow
       };
+      console.log('[Turso Boot] Turso vuoto sulle carte (0 carte), caricati solo wants da Turso.');
       return portfolioCache;
     }
   } catch (e) {
-    console.error('[hydratePortfolioFromDb] Errore caricamento da Turso:', e.message);
+    console.error('[Turso Boot] Errore caricamento da Turso:', e.message);
+    if (isTursoConfigured()) {
+      tursoBootHydrated = false;
+      console.warn('[Turso Boot] Lettura iniziale da Turso fallita: blocco di sicurezza anti-sovrascrittura attivo (tursoBootHydrated = false).');
+    }
   }
 
-  // Fallback read-only a cards-data.js se il DB cloud è ancora vuoto
+  // Fallback read-only a cards-data.js se il DB cloud è ancora vuoto o non raggiungibile al boot
   try {
     const cardsData = require('./cards-data.js');
     const cards = (cardsData.DEFAULT_CARDS || []).map(c => ({ ...c, updatedAt: c.updatedAt || isoNow }));
@@ -683,6 +712,7 @@ async function hydratePortfolioFromDb() {
     portfolioCache = {
       cards,
       wants,
+      version: 0,
       lastUpdated: new Date().toLocaleString("it-IT"),
       lastUpdatedIso: isoNow
     };
@@ -690,12 +720,15 @@ async function hydratePortfolioFromDb() {
     portfolioCache = {
       cards: [],
       wants: [],
+      version: 0,
       lastUpdated: new Date().toLocaleString("it-IT"),
       lastUpdatedIso: isoNow
     };
   }
   return portfolioCache;
 }
+
+const hydratePortfolioFromDb = loadStateFromTurso;
 
 function getCardUniqueKey(card) {
   if (!card || typeof card !== 'object') return '';
@@ -832,12 +865,69 @@ async function saveAllStores(cards, wants, lastUpdated, options = {}) {
     lastUpdatedIso: isoNow
   };
 
+  return syncToTurso(portfolioData, options);
+}
+
+async function syncToTurso(portfolioData, options = {}) {
+  const isoNow = portfolioData.lastUpdatedIso || new Date().toISOString();
+  const tursoConfigured = isTursoConfigured();
+
+  // Blocco di sicurezza anti-sovrascrittura: se le variabili Turso sono configurate
+  // ma la lettura iniziale è fallita, vieta di sovrascrivere Turso con il seed locale
+  // finché una lettura da Turso non va a buon fine.
+  if (tursoConfigured && !tursoBootHydrated) {
+    try {
+      const probeDb = await dbClient.loadPortfolio();
+      tursoBootHydrated = true;
+      const remoteCards = Array.isArray(probeDb?.cards) ? probeDb.cards : [];
+      if (remoteCards.length > portfolioData.cards.length && !options.allowShrink) {
+        const mergedCards = mergeCardsNonDestructive(remoteCards, portfolioData.cards, isoNow);
+        console.log(`[Turso Sync] Recupero lettura riuscito: unite ${remoteCards.length} carte Turso con ${portfolioData.cards.length} locali -> ${mergedCards.length} carte.`);
+        portfolioData = {
+          ...portfolioData,
+          cards: mergedCards
+        };
+      }
+    } catch (probeErr) {
+      console.error('[Turso Sync] Scrittura bloccata: tursoBootHydrated=false e lettura di verifica fallita. Evitata sovrascrittura del DB cloud:', probeErr.message);
+      return {
+        ...portfolioData,
+        tursoSynced: false,
+        blockedBySafetyLock: true,
+        tursoError: `Blocco sicurezza anti-sovrascrittura attivo (lettura Turso fallita: ${probeErr.message})`
+      };
+    }
+  } else {
+    // Verifica sempre se Turso ha più carte della memoria locale prima di scrivere
+    try {
+      const remoteDb = await dbClient.loadPortfolio();
+      const remoteCards = Array.isArray(remoteDb?.cards) ? remoteDb.cards : [];
+      if (remoteCards.length > portfolioData.cards.length && !options.allowShrink) {
+        const mergedCards = mergeCardsNonDestructive(remoteCards, portfolioData.cards, isoNow);
+        console.warn(`[Turso Sync] Turso contiene ${remoteCards.length} carte (> ${portfolioData.cards.length} locali): merge non distruttivo -> ${mergedCards.length} carte.`);
+        portfolioData = {
+          ...portfolioData,
+          cards: mergedCards
+        };
+      }
+    } catch (checkErr) {
+      console.warn('[Turso Sync] Verifica conteggio Turso pre-scrittura non riuscita:', checkErr.message);
+      if (tursoConfigured && !options.forceReplace) {
+        return {
+          ...portfolioData,
+          tursoSynced: false,
+          tursoError: `Verifica conteggio Turso fallita: ${checkErr.message}`
+        };
+      }
+    }
+  }
+
   let lastTursoErr = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       await dbClient.savePortfolio(portfolioData, { replace: true });
       portfolioCache = portfolioData;
-      console.log(`[Turso Sync] Salvataggio completato (tentativo ${attempt}): ${portfolioData.cards.length} carte e ${portfolioData.wants.length} wants persistiti su Turso (v${nextVersion}).`);
+      console.log(`[Turso Sync] Salvataggio completato (tentativo ${attempt}): ${portfolioData.cards.length} carte e ${portfolioData.wants.length} wants persistiti su Turso (v${portfolioData.version}).`);
       return {
         ...portfolioData,
         tursoSynced: true
@@ -2120,7 +2210,7 @@ async function bootstrap() {
   await loadAuthConfig();
   await hydrateJustTcgUsageFromDb();
   await hydrateProviderTokensFromDb();
-  await hydratePortfolioFromDb();
+  await loadStateFromTurso();
   await hydrateGeminiKeyFromDb();
   await metaDeckRepository.hydrateFromDb('yugioh');
 
