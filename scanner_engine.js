@@ -12,20 +12,23 @@
  * 5. Errori espliciti { ok: false, errorCode, message, detail } senza messaggi generici.
  */
 
-const https = require('https');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
 
-const GEMINI_MODEL = String(process.env.GEMINI_MODEL || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash';
-const GEMINI_MODEL_CHAIN = Array.from(
-  new Set([GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'])
-).map((model) => ({ model }));
+const GEMINI_MODEL = String(process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+const GEMINI_FALLBACK_MODEL = GEMINI_MODEL === 'gemini-3.1-flash-lite' ? 'gemini-2.5-flash' : 'gemini-3.1-flash-lite';
+const GEMINI_MODEL_CHAIN = Array.from(new Set([GEMINI_MODEL, GEMINI_FALLBACK_MODEL]))
+  .slice(0, 2)
+  .map((model) => ({ model }));
+
+const unavailableModels = new Set();
+const GEMINI_TIMEOUT_MS = 9000;
+const EXTERNAL_API_TIMEOUT_MS = 9000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const externalHttpCache = new Map();
 const HTTP_CACHE_TTL_MS = 30 * 60 * 1000;
-const keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 12 });
 
 const LANGUAGE_MAP = {
   it: { label: 'Italiano (ITA)', cmId: 5, flag: '🇮🇹', short: 'IT' },
@@ -89,152 +92,108 @@ function stripDataUrlPrefix(b64) {
   return { mimeType: 'image/jpeg', data: raw.replace(/\s+/g, '') };
 }
 
-function postGeminiGenerateContent({ apiKey, model, body, timeoutMs = 30000 }) {
-  const payloadStr = JSON.stringify(body);
-  const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+async function postGeminiGenerateContent({ apiKey, model, body, timeoutMs = GEMINI_TIMEOUT_MS }) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  return new Promise((resolve, reject) => {
-    const req = https.request(
-      {
-        hostname: 'generativelanguage.googleapis.com',
-        port: 443,
-        path,
-        method: 'POST',
-        agent: keepAliveAgent,
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(payloadStr, 'utf8')
-        }
+  let res;
+  let raw = '';
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
       },
-      (res) => {
-        let raw = '';
-        res.on('data', (chunk) => {
-          raw += chunk;
-        });
-        res.on('end', () => {
-          let parsed = null;
-          try {
-            parsed = raw ? JSON.parse(raw) : null;
-          } catch (_) {
-            parsed = null;
-          }
-
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            if (!parsed) {
-              return reject(
-                createScannerError(
-                  'GEMINI_INVALID_RESPONSE',
-                  'Risposta non JSON ricevuta da Gemini API.',
-                  `HTTP ${res.statusCode}: ${raw.slice(0, 240)}`,
-                  502
-                )
-              );
-            }
-            return resolve(parsed);
-          }
-
-          const apiErrMsg = parsed?.error?.message || raw.slice(0, 300) || `HTTP ${res.statusCode}`;
-          const apiErrStatus = parsed?.error?.status || '';
-          const detail = `HTTP ${res.statusCode}${apiErrStatus ? ` (${apiErrStatus})` : ''}: ${apiErrMsg}`;
-
-          if (res.statusCode === 401 || res.statusCode === 403) {
-            return reject(
-              createScannerError(
-                'GEMINI_AUTH_ERROR',
-                'Chiave API Gemini non valida o non autorizzata.',
-                detail,
-                res.statusCode
-              )
-            );
-          }
-          if (res.statusCode === 429 || res.statusCode === 503) {
-            return reject(
-              createScannerError(
-                'GEMINI_RATE_LIMIT',
-                `Servizio Gemini temporaneamente non disponibile (${res.statusCode}).`,
-                detail,
-                res.statusCode
-              )
-            );
-          }
-
-          return reject(
-            createScannerError(
-              `GEMINI_HTTP_${res.statusCode}`,
-              `Errore Gemini API (HTTP ${res.statusCode}).`,
-              detail,
-              res.statusCode >= 400 && res.statusCode < 600 ? res.statusCode : 502
-            )
-          );
-        });
-      }
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    raw = await res.text();
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw createScannerError(
+        'GEMINI_TIMEOUT',
+        'Timeout durante la chiamata a Gemini API.',
+        `Nessuna risposta entro ${timeoutMs}ms dal modello ${model}.`,
+        504
+      );
+    }
+    throw createScannerError(
+      'GEMINI_NETWORK_ERROR',
+      'Errore di rete durante la chiamata a Gemini API.',
+      err?.message || 'Fetch error',
+      502
     );
-
-    req.on('error', (err) => {
-      reject(
-        createScannerError(
-          'GEMINI_NETWORK_ERROR',
-          'Errore di rete durante la chiamata a Gemini API.',
-          err.message || 'Socket error',
-          502
-        )
-      );
-    });
-
-    req.setTimeout(timeoutMs, () => {
-      req.destroy();
-      reject(
-        createScannerError(
-          'GEMINI_TIMEOUT',
-          'Timeout durante la chiamata a Gemini API.',
-          `Nessuna risposta entro ${timeoutMs}ms dal modello ${model}.`,
-          504
-        )
-      );
-    });
-
-    req.write(payloadStr);
-    req.end();
-  });
-}
-
-function fetchHttpsJsonCached(url, timeoutMs = 4500) {
-  const cached = externalHttpCache.get(url);
-  if (cached && cached.expiresAt > Date.now()) {
-    return Promise.resolve(cached.data);
   }
 
-  return new Promise((resolve) => {
-    const req = https.get(
-      url,
-      {
-        agent: keepAliveAgent,
-        headers: { 'User-Agent': 'CardVault-Scanner/3.0', Accept: 'application/json' }
-      },
-      (res) => {
-        let body = '';
-        res.on('data', (c) => (body += c));
-        res.on('end', () => {
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            try {
-              const parsed = JSON.parse(body);
-              externalHttpCache.set(url, { data: parsed, expiresAt: Date.now() + HTTP_CACHE_TTL_MS });
-              resolve(parsed);
-            } catch (_) {
-              resolve(null);
-            }
-          } else {
-            resolve(null);
-          }
-        });
-      }
+  let parsed = null;
+  try {
+    parsed = raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    parsed = null;
+  }
+
+  if (res.ok) {
+    if (!parsed) {
+      throw createScannerError(
+        'GEMINI_INVALID_RESPONSE',
+        'Risposta non JSON ricevuta da Gemini API.',
+        `HTTP ${res.status}: ${raw.slice(0, 240)}`,
+        502
+      );
+    }
+    return parsed;
+  }
+
+  const apiErrMsg = parsed?.error?.message || raw.slice(0, 300) || `HTTP ${res.status}`;
+  const apiErrStatus = parsed?.error?.status || '';
+  const detail = `HTTP ${res.status}${apiErrStatus ? ` (${apiErrStatus})` : ''}: ${apiErrMsg}`;
+
+  if (res.status === 401 || res.status === 403) {
+    throw createScannerError(
+      'GEMINI_AUTH_ERROR',
+      'Chiave API Gemini non valida o non autorizzata.',
+      detail,
+      res.status
     );
-    req.on('error', () => resolve(null));
-    req.setTimeout(timeoutMs, () => {
-      req.destroy();
-      resolve(null);
+  }
+  if (res.status === 429 || res.status === 503) {
+    throw createScannerError(
+      'GEMINI_RATE_LIMIT',
+      `Servizio Gemini temporaneamente non disponibile (${res.status}).`,
+      detail,
+      res.status
+    );
+  }
+
+  throw createScannerError(
+    `GEMINI_HTTP_${res.status}`,
+    `Errore Gemini API (HTTP ${res.status}).`,
+    detail,
+    res.status >= 400 && res.status < 600 ? res.status : 502
+  );
+}
+
+async function fetchHttpsJsonCached(url, timeoutMs = EXTERNAL_API_TIMEOUT_MS) {
+  const cached = externalHttpCache.get(url);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'CardVault-Scanner/3.0',
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(timeoutMs)
     });
-  });
+    if (!res.ok) return null;
+    const parsed = await res.json();
+    externalHttpCache.set(url, { data: parsed, expiresAt: Date.now() + HTTP_CACHE_TTL_MS });
+    return parsed;
+  } catch (_) {
+    return null;
+  }
 }
 
 function buildGeminiPrompts(promptGameId) {
@@ -547,35 +506,41 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
   let responseJson = null;
   let modelUsed = GEMINI_MODEL;
   let lastModelErr = null;
-  const chainStartMs = Date.now();
-  for (const entry of GEMINI_MODEL_CHAIN) {
-    const modelBody = /^gemini-3/i.test(entry.model)
+  const activeChain = GEMINI_MODEL_CHAIN.filter((e) => !unavailableModels.has(e.model));
+  const chainToTry = activeChain.length > 0 ? activeChain : GEMINI_MODEL_CHAIN;
+
+  for (let i = 0; i < chainToTry.length; i += 1) {
+    const entry = chainToTry[i];
+    const isGemini3 = /^gemini-3/i.test(entry.model);
+    const supportsMinimal = /^gemini-3\.(1|5|6)/i.test(entry.model) || entry.model === 'gemini-3-flash-preview';
+    const modelBody = isGemini3
       ? {
           ...requestBody,
           generationConfig: {
             ...requestBody.generationConfig,
-            thinkingConfig: { thinkingLevel: 'low' }
+            thinkingConfig: { thinkingLevel: supportsMinimal ? 'minimal' : 'low' }
           }
         }
       : requestBody;
+
     try {
       responseJson = await postGeminiGenerateContent({
         apiKey: resolvedApiKey,
         model: entry.model,
-        body: modelBody
+        body: modelBody,
+        timeoutMs: GEMINI_TIMEOUT_MS
       });
       modelUsed = entry.model;
       break;
     } catch (err) {
       lastModelErr = err;
-      if (err?.errorCode === 'GEMINI_HTTP_404') {
+      const hasFallback = i < chainToTry.length - 1;
+      if (err?.errorCode === 'GEMINI_HTTP_404' && hasFallback) {
+        unavailableModels.add(entry.model);
         continue;
       }
-      if (err?.errorCode === 'GEMINI_RATE_LIMIT') {
-        await sleep(250);
-        continue;
-      }
-      if (err?.errorCode === 'GEMINI_TIMEOUT' && Date.now() - chainStartMs < 45000) {
+      if (err?.errorCode === 'GEMINI_RATE_LIMIT' && hasFallback) {
+        await sleep(200);
         continue;
       }
       throw err;
@@ -597,7 +562,8 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
     );
   }
 
-  const cleanedText = rawText
+  const fenceMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const cleanedText = (fenceMatch ? fenceMatch[1] : rawText)
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
@@ -644,9 +610,11 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
   }
 
   const parsedCards = rawCards.slice(0, 3).map((c) => parseCardEntry(storeGameId, c));
-  const primary = parsedCards[0];
-  primary.modelUsed = modelUsed;
-  primary.detectedCards = parsedCards;
+  const primary = {
+    ...parsedCards[0],
+    modelUsed,
+    detectedCards: parsedCards
+  };
 
   if (!primary.printedName && !primary.setCode) {
     throw createScannerError(

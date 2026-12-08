@@ -499,10 +499,20 @@ function readJsonBody(req, maxBytes = 25 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let body = '';
     let size = 0;
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > maxBytes) {
-        reject(new Error('Payload immagine superiore a 25MB'));
+        const err = new Error('Payload immagine superiore a 25MB');
+        err.errorCode = 'PAYLOAD_TOO_LARGE';
+        err.httpStatus = 413;
+        finish(reject, err);
         req.destroy();
         return;
       }
@@ -510,19 +520,52 @@ function readJsonBody(req, maxBytes = 25 * 1024 * 1024) {
     });
     req.on('end', () => {
       try {
-        resolve(body ? JSON.parse(body) : {});
+        finish(resolve, body ? JSON.parse(body) : {});
       } catch (e) {
-        reject(new Error('JSON non valido'));
+        const err = new Error('JSON non valido nel body della richiesta');
+        err.errorCode = 'INVALID_JSON';
+        err.httpStatus = 400;
+        finish(reject, err);
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => finish(reject, err));
+    req.on('aborted', () => {
+      const err = new Error('Upload immagine interrotto dal client');
+      err.errorCode = 'REQUEST_ABORTED';
+      err.httpStatus = 400;
+      finish(reject, err);
+    });
   });
 }
 
 function sendJson(res, statusCode, payload) {
-  if (!res || res.headersSent || res.writableEnded) return;
-  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(payload));
+  if (!res || res.writableEnded) return;
+  let serialized;
+  try {
+    serialized = JSON.stringify(payload);
+  } catch (serErr) {
+    serialized = JSON.stringify({
+      success: false,
+      ok: false,
+      errorCode: 'JSON_SERIALIZE_ERROR',
+      code: 'JSON_SERIALIZE_ERROR',
+      message: 'Errore serializzazione risposta JSON.',
+      error: 'Errore serializzazione risposta JSON.',
+      detail: serErr?.message || 'Circular or invalid JSON payload'
+    });
+    statusCode = 500;
+  }
+  if (res.headersSent) {
+    try {
+      res.end();
+    } catch (_) {}
+    return;
+  }
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(serialized, 'utf8')
+  });
+  res.end(serialized);
 }
 
 /**
@@ -1067,12 +1110,22 @@ async function handleScannerRequest(req, res, ctx) {
   // Analisi Fotocamera: Identificazione + ROI + Classificazione Banda A / B / C
   if (urlPath === '/api/scanner/analyze' && req.method === 'POST') {
     const t0 = Date.now();
+    let tStep = t0;
+    const logTrace = (label, extra = '') => {
+      const now = Date.now();
+      const delta = now - tStep;
+      tStep = now;
+      console.log(`[SCAN_TRACE] +${delta}ms ${label}${extra ? ` ${extra}` : ''}`);
+      return delta;
+    };
+
     try {
       const payload = await readJsonBody(req);
       const imageBase64 = payload.imageBase64 || payload.frontBase64;
       const activeGameId = payload.gameId || 'yugioh';
 
       if (!imageBase64) {
+        logTrace('payload_empty');
         sendJson(res, 400, {
           success: false,
           ok: false,
@@ -1087,23 +1140,24 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
+      logTrace('payload_ok', `(game=${activeGameId}, b64Len=${String(imageBase64).length})`);
+
       const activeKey = String(payload.geminiApiKey || '').trim() || getSavedGeminiKey();
       if (payload.geminiApiKey && !getSavedGeminiKey()) {
-        try {
-          runtimeGeminiApiKey = String(payload.geminiApiKey).trim();
-          await dbClient.setKv('gemini_api_key', runtimeGeminiApiKey);
-        } catch (e) {}
+        runtimeGeminiApiKey = String(payload.geminiApiKey).trim();
+        Promise.resolve(dbClient.setKv('gemini_api_key', runtimeGeminiApiKey)).catch(() => {});
       }
 
-      const tVision0 = Date.now();
       const { extracted, roiSignature } = await extractCardIdentityAndRoi({
         imageBase64,
         activeGameId,
         geminiApiKey: activeKey
       });
-      const visionMs = Date.now() - tVision0;
+      const visionMs = logTrace(
+        'gemini_ok',
+        `(model=${extracted?.modelUsed || 'default'}, name="${extracted?.printedName || ''}", set="${extracted?.setCode || ''}")`
+      );
 
-      const tDb0 = Date.now();
       const resolution = await resolveCandidatesAndConfidenceBand({
         extracted,
         roiSignature,
@@ -1116,7 +1170,10 @@ async function handleScannerRequest(req, res, ctx) {
           getExpansionBlueprints: ctx.getExpansionBlueprints
         }
       });
-      const dbMs = Date.now() - tDb0;
+      const dbMs = logTrace(
+        'catalog_ok',
+        `(band=${resolution?.confidenceBand || 'C'}, candidates=${resolution?.candidates?.length || 0})`
+      );
 
       // Sezione 1.4 & Sezione 7: mostra il Resoconto di Conferma 1-tap di default
       // (auto-commit silenzioso solo se esplicitamente richiesto dal client)
@@ -1131,6 +1188,7 @@ async function handleScannerRequest(req, res, ctx) {
         });
         await store.flushSave();
         await syncVariantToLegacyStores(ctx, chosen, resolution.language, 1);
+        logTrace('autocommit_ok');
       }
 
       const totalMs = Date.now() - t0;
@@ -1150,21 +1208,31 @@ async function handleScannerRequest(req, res, ctx) {
         (errorCode === 'MISSING_API_KEY' || errorCode === 'EMPTY_IMAGE' ? 400 : errorCode === 'GEMINI_RATE_LIMIT' ? 503 : 500);
       const message = err?.message || 'Errore sconosciuto durante la scansione';
       const detail = err?.detail || (err?.cause?.message && err.cause.message !== message ? `${message} (${err.cause.message})` : message);
-      if (!res.headersSent) {
-        sendJson(res, status, {
+      console.error(`[SCAN_TRACE] +${Date.now() - tStep}ms scan_error (code=${errorCode}, status=${status}, total=${Date.now() - t0}ms): ${detail}`);
+      sendJson(res, status, {
+        success: false,
+        ok: false,
+        errorCode,
+        code: errorCode,
+        message,
+        error: message,
+        detail,
+        errorDetail: detail,
+        details: detail
+      });
+      return true;
+    } finally {
+      if (res && !res.writableEnded) {
+        sendJson(res, 500, {
           success: false,
           ok: false,
-          errorCode,
-          code: errorCode,
-          message,
-          error: message,
-          detail,
-          errorDetail: detail,
-          details: detail
+          errorCode: 'SCAN_UNTERMINATED_RESPONSE',
+          code: 'SCAN_UNTERMINATED_RESPONSE',
+          message: 'Risposta di emergenza scanner.',
+          error: 'Risposta di emergenza scanner.'
         });
       }
     }
-    return true;
   }
 
   // Lookup manuale adattivo (supporta Codice Set, Passcode 8 cifre, Frazione X/Y, HP e Nome!)
