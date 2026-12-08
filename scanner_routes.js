@@ -1144,6 +1144,7 @@ async function handleScannerRequest(req, res, ctx) {
         success: false,
         code: isMissingKey ? 'GEMINI_KEY_MISSING' : isBusy ? 'AI_BUSY' : 'SCAN_ERROR',
         error: err.message || 'OCR non riuscito',
+        errorDetail: err?.message || 'Errore sconosciuto',
         details: technicalDetails
       });
     }

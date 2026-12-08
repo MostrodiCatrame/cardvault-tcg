@@ -177,12 +177,17 @@ function fetchHttpsJsonCached(url, timeoutMs = 4500) {
 }
 
 function stripDataUrlPrefix(b64) {
-  if (!b64) return { data: '', mimeType: 'image/jpeg' };
-  const idx = b64.indexOf(';base64,');
-  if (idx !== -1 && b64.startsWith('data:')) {
-    return { mimeType: b64.slice(5, idx), data: b64.slice(idx + 8) };
+  const raw = String(b64 || '').trim();
+  if (!raw) return { data: '', mimeType: 'image/jpeg' };
+  const match = raw.match(/^data:([^;]+);base64,(.*)$/is);
+  if (match) {
+    return { mimeType: match[1].trim() || 'image/jpeg', data: match[2].trim() };
   }
-  return { mimeType: 'image/jpeg', data: b64 };
+  const idx = raw.indexOf(';base64,');
+  if (idx !== -1 && raw.toLowerCase().startsWith('data:')) {
+    return { mimeType: raw.slice(5, idx).split(';')[0] || 'image/jpeg', data: raw.slice(idx + 8).trim() };
+  }
+  return { mimeType: 'image/jpeg', data: raw };
 }
 
 function scanOrderedRoiZones(zoneReadings, regexObj) {
