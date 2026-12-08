@@ -1071,8 +1071,13 @@ async function handleScannerRequest(req, res, ctx) {
       if (!imageBase64) {
         sendJson(res, 400, {
           success: false,
-          code: 'IMAGE_MISSING',
-          error: 'Immagine carta mancante.',
+          ok: false,
+          errorCode: 'EMPTY_IMAGE',
+          code: 'EMPTY_IMAGE',
+          message: 'Immagine carta mancante o vuota.',
+          error: 'Immagine carta mancante o vuota.',
+          detail: 'Campo imageBase64/frontBase64 assente o vuoto nel body JSON.',
+          errorDetail: 'Campo imageBase64/frontBase64 assente o vuoto nel body JSON.',
           details: 'Campo imageBase64/frontBase64 assente o vuoto nel body JSON.'
         });
         return true;
@@ -1134,18 +1139,22 @@ async function handleScannerRequest(req, res, ctx) {
         autoCommitted
       });
     } catch (err) {
-      const isMissingKey = String(err.message || '').startsWith('GEMINI_KEY_MISSING');
-      const isBusy = /503|congestionat|sovraccaric/i.test(String(err.message || ''));
-      const technicalDetails =
-        err?.cause?.message && err.cause.message !== err.message
-          ? `${err.message} (${err.cause.message})`
-          : err?.message || 'Errore sconosciuto';
-      sendJson(res, isMissingKey ? 400 : isBusy ? 503 : 500, {
+      const errorCode = err?.errorCode || (String(err?.message || '').startsWith('GEMINI_KEY_MISSING') ? 'MISSING_API_KEY' : 'SCAN_ERROR');
+      const status =
+        Number(err?.httpStatus) ||
+        (errorCode === 'MISSING_API_KEY' || errorCode === 'EMPTY_IMAGE' ? 400 : errorCode === 'GEMINI_RATE_LIMIT' ? 503 : 500);
+      const message = err?.message || 'Errore sconosciuto durante la scansione';
+      const detail = err?.detail || (err?.cause?.message && err.cause.message !== message ? `${message} (${err.cause.message})` : message);
+      sendJson(res, status, {
         success: false,
-        code: isMissingKey ? 'GEMINI_KEY_MISSING' : isBusy ? 'AI_BUSY' : 'SCAN_ERROR',
-        error: err.message || 'OCR non riuscito',
-        errorDetail: err?.message || 'Errore sconosciuto',
-        details: technicalDetails
+        ok: false,
+        errorCode,
+        code: errorCode,
+        message,
+        error: message,
+        detail,
+        errorDetail: detail,
+        details: detail
       });
     }
     return true;

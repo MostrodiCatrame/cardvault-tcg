@@ -1,43 +1,27 @@
 /**
- * PIPELINE DI RICONOSCIMENTO ADATTIVA ULTRA-RAPIDA (< 1.5s per Scansione a Raffica)
- * Ottimizzazioni chiave:
- * 1. Schema JSON piatto a ~40 token di output (6x più veloce del vecchio schema annidato).
- * 2. thinking_level forzato al minimo per modello ('minimal' su Flash-Lite, 'low' su Gemini 4) -> taglia 8-10s di reasoning inutile.
- * 3. Lookup locale istantaneo (0ms se carta già vista) + YGOPRODeck/Scryfall/TCGdex leggero (~180ms).
- * 4. Riconciliazione CardTrader spostata in worker ASINCRONO non bloccante in background (Sez. 3 Architettura).
+ * Scanner Engine v3 — Pipeline REST Gemini strutturata, anti-riflesso e trasparente negli errori.
+ *
+ * Caratteristiche:
+ * 1. Validazione input Base64 (pulizia prefisso data:image/...;base64, + check EMPTY_IMAGE) e API key (MISSING_API_KEY).
+ * 2. Chiamata REST diretta a generativelanguage.googleapis.com/v1beta/models/...:generateContent
+ *    con generationConfig: { responseMimeType: "application/json", temperature: 0.1 }.
+ * 3. Estrazione JSON rigorosa { cards: [...] } (1-3 carte nello stesso scatto) con disambiguazione caratteri
+ *    visivamente simili (0/O/8/B, 1/I/L, 5/S, 2/Z).
+ * 4. Risoluzione incrociata Nome <-> Codice Set con fallback su ricerca per cardName e ordinamento per
+ *    prefisso set / distanza di Levenshtein minima, restituendo fino a 3 candidates selezionabili.
+ * 5. Errori espliciti { ok: false, errorCode, message, detail } senza messaggi generici.
  */
 
 const https = require('https');
-const { GoogleGenAI } = require('@google/genai');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
 
-// Catena ordinata per velocità, accuratezza OCR e resilienza anti-503 / fallback modelli attivi
-const ENV_GEMINI_MODEL = String(process.env.GEMINI_MODEL || '').trim();
-const RAW_MODEL_CHAIN = [
-  ...(ENV_GEMINI_MODEL ? [{ model: ENV_GEMINI_MODEL }] : []),
-  { model: 'gemini-2.5-flash' },
-  { model: 'gemini-2.5-flash-lite' }
-];
-const GEMINI_MODEL_CHAIN = RAW_MODEL_CHAIN.filter(
-  (entry, idx, arr) => arr.findIndex((x) => x.model === entry.model) === idx
-);
+const GEMINI_MODEL = String(process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+const GEMINI_MODEL_CHAIN = [{ model: GEMINI_MODEL }];
 
-const GEMINI_MODEL = GEMINI_MODEL_CHAIN[0].model;
-
-// Cache HTTP in-memory per evitare chiamate ripetute a YGOPRODeck/Scryfall/TCGdex durante la raffica!
 const externalHttpCache = new Map();
 const HTTP_CACHE_TTL_MS = 30 * 60 * 1000;
-const geminiClientCache = new Map();
-
-function getGeminiClient(apiKey) {
-  let client = geminiClientCache.get(apiKey);
-  if (!client) {
-    client = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
-    geminiClientCache.set(apiKey, client);
-  }
-  return client;
-}
+const keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 12 });
 
 const LANGUAGE_MAP = {
   it: { label: 'Italiano (ITA)', cmId: 5, flag: '🇮🇹', short: 'IT' },
@@ -50,92 +34,165 @@ const LANGUAGE_MAP = {
   ko: { label: 'Coreano (KR)', cmId: 10, flag: '🇰🇷', short: 'KR' }
 };
 
-// Schema JSON strutturato per OCR affidabile con campi separati
-const ULTRA_FAST_SCHEMA = {
-  type: 'object',
-  properties: {
-    ok: { type: 'boolean', description: 'True if a trading card is clearly visible' },
-    cardName: { type: 'string', description: 'Exact printed card title at top of the card' },
-    enName: { type: 'string', description: 'Canonical English card name if known, else same as cardName' },
-    setCode: { type: 'string', description: 'Set prefix code ONLY (e.g. LDS2, LOB, M21, SV04), empty if illegible' },
-    collectorNumber: { type: 'string', description: 'Collector number ONLY (e.g. IT001, 001, 123/198), empty if illegible' },
-    codeZoneB: { type: 'string', description: 'Fallback code zone (YGO pendulum bottom-left / MTG center / PKM bottom-right)' },
-    language: { type: 'string', enum: ['it', 'en', 'ja', 'de', 'fr', 'es', 'pt', 'ko'] },
-    confidence: { type: 'string', enum: ['high', 'medium', 'low'], description: 'Overall OCR confidence on cardName + setCode + collectorNumber' },
-    passcode: { type: 'string', description: 'YGO 8-digit bottom-left number if clearly legible, else empty' },
-    edText: { type: 'string', description: '1st Edition / 1a Edizione / Limited text if present, else empty' },
-    hp: { type: 'number', description: 'Pokemon HP number top-right, else 0' },
-    finish: { type: 'string', description: 'Observed finish cue: Normal, Foil, Reverse, Super Rare, Ultra Rare, Secret Rare, Ghost Rare, Ultimate Rare, QCR' }
-  },
-  required: ['ok', 'cardName', 'enName', 'setCode', 'collectorNumber', 'codeZoneB', 'language', 'confidence', 'passcode', 'edText', 'hp', 'finish']
-};
-
-const OCR_SYSTEM_INSTRUCTION =
-  'You are a precision Trading Card Game OCR engine. Extract only what is visibly printed on the card. ' +
-  'CRITICAL CHARACTER DISAMBIGUATION for setCode and collectorNumber: ' +
-  'never confuse visually similar characters: 0 vs O vs 8 vs B, 1 vs I vs L, 5 vs S, 2 vs Z. ' +
-  'Inspect letterforms carefully (e.g., 0 is narrower/oval, O is rounder, B has a flat left stem, 1 has a serif/flag, I is straight, S is curved, 5 has a flat top bar). ' +
-  'NEVER invent, guess, or hallucinate illegible digits or letters: if any part of setCode, collectorNumber, or passcode is blurry, glinting, or unreadable, leave that part empty and set confidence to "low" (or "medium" if only minor uncertainty). ' +
-  'Always separate cardName, setCode, collectorNumber, language, and confidence cleanly.';
-
-function isAuthGeminiError(err) {
-  const status = Number(err?.status || err?.code || 0);
-  const msg = String(err?.message || '');
-  return (
-    status === 401 ||
-    status === 403 ||
-    /api.?key.?not.?valid|invalid.?api.?key|permission.?denied|unauthenticated/i.test(msg)
-  );
+function createScannerError(errorCode, message, detail = '', httpStatus = 500) {
+  const err = new Error(message);
+  err.ok = false;
+  err.errorCode = errorCode;
+  err.detail = detail || message;
+  err.httpStatus = httpStatus;
+  err.payload = {
+    ok: false,
+    errorCode,
+    message,
+    detail: err.detail
+  };
+  return err;
 }
 
-function isTransientGeminiError(err) {
-  const status = Number(err?.status || err?.code || 0);
-  const msg = String(err?.message || '');
-  return (
-    status === 503 ||
-    status === 429 ||
-    status === 500 ||
-    /\b(503|429|500)\b/.test(msg) ||
-    /high demand|overloaded|unavailable|resource.?exhausted|rate.?limit|try again later/i.test(msg)
-  );
+function normalizePromptGameId(gameId) {
+  const g = String(gameId || 'yugioh').trim().toLowerCase();
+  if (g === 'mtg' || g === 'magic') return 'magic';
+  if (g === 'pokemon' || g === 'pkmn') return 'pokemon';
+  if (g === 'riftbound' || g === 'rfb') return 'riftbound';
+  return 'yugioh';
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function normalizeStoreGameId(gameId) {
+  const g = String(gameId || 'yugioh').trim().toLowerCase();
+  if (g === 'magic' || g === 'mtg') return 'mtg';
+  if (g === 'pokemon' || g === 'pkmn') return 'pokemon';
+  if (g === 'riftbound' || g === 'rfb') return 'riftbound';
+  return 'yugioh';
+}
 
-async function createFastInteractionWithFallback(ai, basePayload) {
-  let lastErr = null;
-  for (const entry of GEMINI_MODEL_CHAIN) {
-    try {
-      const generationConfig = { temperature: 0 };
-      if (entry.thinkingLevel) {
-        generationConfig.thinking_level = entry.thinkingLevel;
-      }
-      const response = await ai.interactions.create({
-        ...basePayload,
-        model: entry.model,
-        generation_config: generationConfig
-      });
-      return { response, modelUsed: entry.model };
-    } catch (err) {
-      lastErr = err;
-      if (isAuthGeminiError(err)) throw err;
-      if (isTransientGeminiError(err)) {
-        await sleep(220);
-      }
-    }
+function stripDataUrlPrefix(b64) {
+  const raw = String(b64 || '').trim();
+  if (!raw) return { data: '', mimeType: 'image/jpeg' };
+
+  const match = raw.match(/^data:([^;]+);base64,(.*)$/is);
+  if (match) {
+    const cleanData = match[2].replace(/\s+/g, '');
+    return { mimeType: match[1].trim() || 'image/jpeg', data: cleanData };
   }
-  const reason = String(lastErr?.message || 'Errore sconosciuto chiamando Gemini API').trim();
-  const isBusy = isTransientGeminiError(lastErr);
-  const finalErr = new Error(
-    isBusy
-      ? `Servizio Vision temporaneamente sovraccarico (503): ${reason}`
-      : `Errore chiamata Gemini Vision: ${reason}`
-  );
-  finalErr.cause = lastErr;
-  throw finalErr;
+
+  const idx = raw.indexOf(';base64,');
+  if (idx !== -1 && raw.toLowerCase().startsWith('data:')) {
+    const mime = raw.slice(5, idx).split(';')[0].trim() || 'image/jpeg';
+    const cleanData = raw.slice(idx + 8).replace(/\s+/g, '');
+    return { mimeType: mime, data: cleanData };
+  }
+
+  return { mimeType: 'image/jpeg', data: raw.replace(/\s+/g, '') };
 }
 
-const keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 12 });
+function postGeminiGenerateContent({ apiKey, model, body, timeoutMs = 25000 }) {
+  const payloadStr = JSON.stringify(body);
+  const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: 'generativelanguage.googleapis.com',
+        port: 443,
+        path,
+        method: 'POST',
+        agent: keepAliveAgent,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payloadStr, 'utf8')
+        }
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : null;
+          } catch (_) {
+            parsed = null;
+          }
+
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            if (!parsed) {
+              return reject(
+                createScannerError(
+                  'GEMINI_INVALID_RESPONSE',
+                  'Risposta non JSON ricevuta da Gemini API.',
+                  `HTTP ${res.statusCode}: ${raw.slice(0, 240)}`,
+                  502
+                )
+              );
+            }
+            return resolve(parsed);
+          }
+
+          const apiErrMsg = parsed?.error?.message || raw.slice(0, 300) || `HTTP ${res.statusCode}`;
+          const apiErrStatus = parsed?.error?.status || '';
+          const detail = `HTTP ${res.statusCode}${apiErrStatus ? ` (${apiErrStatus})` : ''}: ${apiErrMsg}`;
+
+          if (res.statusCode === 401 || res.statusCode === 403) {
+            return reject(
+              createScannerError(
+                'GEMINI_AUTH_ERROR',
+                'Chiave API Gemini non valida o non autorizzata.',
+                detail,
+                res.statusCode
+              )
+            );
+          }
+          if (res.statusCode === 429 || res.statusCode === 503) {
+            return reject(
+              createScannerError(
+                'GEMINI_RATE_LIMIT',
+                `Servizio Gemini temporaneamente non disponibile (${res.statusCode}).`,
+                detail,
+                res.statusCode
+              )
+            );
+          }
+
+          return reject(
+            createScannerError(
+              `GEMINI_HTTP_${res.statusCode}`,
+              `Errore Gemini API (HTTP ${res.statusCode}).`,
+              detail,
+              res.statusCode >= 400 && res.statusCode < 600 ? res.statusCode : 502
+            )
+          );
+        });
+      }
+    );
+
+    req.on('error', (err) => {
+      reject(
+        createScannerError(
+          'GEMINI_NETWORK_ERROR',
+          'Errore di rete durante la chiamata a Gemini API.',
+          err.message || 'Socket error',
+          502
+        )
+      );
+    });
+
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      reject(
+        createScannerError(
+          'GEMINI_TIMEOUT',
+          'Timeout durante la chiamata a Gemini API.',
+          `Nessuna risposta entro ${timeoutMs}ms dal modello ${model}.`,
+          504
+        )
+      );
+    });
+
+    req.write(payloadStr);
+    req.end();
+  });
+}
 
 function fetchHttpsJsonCached(url, timeoutMs = 4500) {
   const cached = externalHttpCache.get(url);
@@ -148,7 +205,7 @@ function fetchHttpsJsonCached(url, timeoutMs = 4500) {
       url,
       {
         agent: keepAliveAgent,
-        headers: { 'User-Agent': 'CardVault-Burst-Scanner/3.5', Accept: 'application/json' }
+        headers: { 'User-Agent': 'CardVault-Scanner/3.0', Accept: 'application/json' }
       },
       (res) => {
         let body = '';
@@ -159,7 +216,7 @@ function fetchHttpsJsonCached(url, timeoutMs = 4500) {
               const parsed = JSON.parse(body);
               externalHttpCache.set(url, { data: parsed, expiresAt: Date.now() + HTTP_CACHE_TTL_MS });
               resolve(parsed);
-            } catch (e) {
+            } catch (_) {
               resolve(null);
             }
           } else {
@@ -176,35 +233,178 @@ function fetchHttpsJsonCached(url, timeoutMs = 4500) {
   });
 }
 
-function stripDataUrlPrefix(b64) {
-  const raw = String(b64 || '').trim();
-  if (!raw) return { data: '', mimeType: 'image/jpeg' };
-  const match = raw.match(/^data:([^;]+);base64,(.*)$/is);
-  if (match) {
-    return { mimeType: match[1].trim() || 'image/jpeg', data: match[2].trim() };
-  }
-  const idx = raw.indexOf(';base64,');
-  if (idx !== -1 && raw.toLowerCase().startsWith('data:')) {
-    return { mimeType: raw.slice(5, idx).split(';')[0] || 'image/jpeg', data: raw.slice(idx + 8).trim() };
-  }
-  return { mimeType: 'image/jpeg', data: raw };
+function buildGeminiPrompts(promptGameId) {
+  const gameHints = {
+    yugioh:
+      'Yu-Gi-Oh!: title at top; setCode + collectorNumber below artwork right (e.g. setCode "LDS2", collectorNumber "IT001" or "EN001") or bottom-left for Pendulum; edition ("1st Edition", "1a Edizione", "Limited Edition", "Unlimited") near set code or bottom-left.',
+    pokemon:
+      'Pokémon: title at top; setCode at bottom-left/right (e.g. "SV04", "MEW", "SWSH12", "SVP") and collectorNumber as fraction (e.g. "123/198") or promo number.',
+    magic:
+      'Magic: The Gathering: title at top-left; 3-char setCode at bottom-left (e.g. "M21", "MH3", "BLB") alongside language (EN/IT/FR/DE/ES/PT/JP) and collectorNumber (e.g. "0042" or "42/280").',
+    riftbound:
+      'Riftbound: title at top; setCode and collectorNumber in the card footer.'
+  };
+
+  const systemInstruction =
+    'You are a high-precision Trading Card Game (TCG) OCR engine tolerant to glare, foil reflections, and slight tilt. ' +
+    'Extract ONLY what is visibly printed on the card(s). Ignore lore/effect body text. ' +
+    'CRITICAL CHARACTER DISAMBIGUATION for setCode and collectorNumber: ' +
+    'never confuse visually similar characters: 0 vs O vs 8 vs B, 1 vs I vs L, 5 vs S, 2 vs Z. ' +
+    'Carefully inspect glyph geometry (0 is narrow oval, O is round, 8 has two closed loops, B has a straight left stem; ' +
+    '1 has top flag/base serif, I is a straight bar, L has bottom horizontal bar; 5 has flat top bar, S is curved; 2 has curved top + flat base, Z has sharp diagonal). ' +
+    'Never hallucinate unreadable characters: if glare hides part of a code, leave that part empty and set confidence to "low" or "medium". ' +
+    'If 1 to 3 cards are visible in the same photo, return all of them in the "cards" array ordered left-to-right / top-to-bottom. ' +
+    'Return STRICT JSON only matching: ' +
+    '{ "cards": [{ "cardName": "", "setCode": "", "collectorNumber": "", "language": "", "edition": "", "confidence": "high|medium|low" }] }.';
+
+  const userPrompt =
+    `Active gameId: "${promptGameId}". ${gameHints[promptGameId] || ''} ` +
+    'Extract 1-3 visible cards into JSON: ' +
+    '{ "cards": [{ "cardName": "exact printed title", "setCode": "set prefix only, e.g. LDS2, M21, SV04", "collectorNumber": "e.g. IT001, 042, 123/198", "language": "it|en|ja|de|fr|es|pt|ko", "edition": "1st Edition|Unlimited|Limited Edition|Standard", "confidence": "high|medium|low" }] }.';
+
+  return { systemInstruction, userPrompt };
 }
 
-function scanOrderedRoiZones(zoneReadings, regexObj) {
-  for (const z of zoneReadings) {
-    const txt = String(z.text || '').trim();
-    if (!txt) continue;
-    const match = regexObj.exec(txt);
-    if (match) {
-      return {
-        fullMatch: match[0],
-        groups: match.slice(1),
-        zoneId: z.id,
-        rawText: txt
-      };
+function normalizeLanguageIso(rawLang) {
+  const s = String(rawLang || '').trim().toLowerCase();
+  if (!s) return 'it';
+  if (LANGUAGE_MAP[s]) return s;
+  if (s === 'jp' || s.startsWith('ja') || s.includes('giapp') || s.includes('japan')) return 'ja';
+  if (s.startsWith('en') || s.includes('ingl') || s.includes('eng')) return 'en';
+  if (s.startsWith('it')) return 'it';
+  if (s.startsWith('de') || s.includes('ted') || s.includes('ger')) return 'de';
+  if (s.startsWith('fr')) return 'fr';
+  if (s.startsWith('es') || s === 'sp' || s.includes('spa')) return 'es';
+  if (s.startsWith('pt') || s.includes('port')) return 'pt';
+  if (s.startsWith('ko') || s === 'kr' || s.includes('cor') || s.includes('kor')) return 'ko';
+  return 'it';
+}
+
+function normalizeConfidence(rawConf) {
+  const c = String(rawConf || '').trim().toLowerCase();
+  if (c === 'high' || c === 'medium' || c === 'low') return c;
+  return 'medium';
+}
+
+function normalizeEdition(gameId, rawEdition) {
+  const ed = String(rawEdition || '').trim();
+  if (/limit/i.test(ed)) return 'Limited Edition';
+  if (/1st|1[ªa°]?\s*ed/i.test(ed)) return '1st Edition';
+  if (/unlim/i.test(ed)) return 'Unlimited';
+  if (gameId === 'mtg') return 'Standard';
+  return ed || 'Unlimited';
+}
+
+function parseCardEntry(gameId, rawCard) {
+  const storeGameId = normalizeStoreGameId(gameId);
+  const cardName = String(rawCard?.cardName || rawCard?.name || '').trim();
+  const rawSet = String(rawCard?.setCode || '').trim();
+  const rawNum = String(rawCard?.collectorNumber || '').trim();
+  const confLabel = normalizeConfidence(rawCard?.confidence);
+  const nameConfidence = confLabel === 'high' ? 0.95 : confLabel === 'medium' ? 0.72 : 0.45;
+
+  let setCode = null;
+  let collectorNumber = null;
+  let printedTotalY = null;
+  let fullPrintedCode = null;
+  let languageIso = normalizeLanguageIso(rawCard?.language);
+
+  const combined = [rawSet, rawNum].filter(Boolean).join(rawSet.includes('-') || !rawNum ? '' : '-');
+
+  if (storeGameId === 'yugioh') {
+    const ygoMatch = /\b([A-Z0-9]{2,6})-(IT|EN|DE|FR|SP|ES|PT|JP|AE|KR|[IEGFS])([A-Z]?\d{1,4})\b/i.exec(combined);
+    if (ygoMatch) {
+      setCode = ygoMatch[1].toUpperCase();
+      const langPart = ygoMatch[2].toUpperCase();
+      collectorNumber = ygoMatch[3].toUpperCase();
+      fullPrintedCode = `${setCode}-${langPart}${collectorNumber}`;
+      const langMap = { IT: 'it', I: 'it', EN: 'en', E: 'en', AE: 'en', DE: 'de', G: 'de', FR: 'fr', F: 'fr', SP: 'es', ES: 'es', S: 'es', PT: 'pt', JP: 'ja', KR: 'ko' };
+      if (langMap[langPart] && !rawCard?.language) languageIso = langMap[langPart];
+    } else {
+      if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
+      if (rawNum) {
+        const numMatch = /^(IT|EN|DE|FR|SP|ES|PT|JP|AE|KR|[IEGFS])?([A-Z]?\d{1,4})$/i.exec(rawNum);
+        if (numMatch) {
+          collectorNumber = numMatch[2].toUpperCase();
+          if (numMatch[1] && !rawCard?.language) {
+            const langMap = { IT: 'it', I: 'it', EN: 'en', E: 'en', AE: 'en', DE: 'de', G: 'de', FR: 'fr', F: 'fr', SP: 'es', ES: 'es', S: 'es', PT: 'pt', JP: 'ja', KR: 'ko' };
+            if (langMap[numMatch[1].toUpperCase()]) languageIso = langMap[numMatch[1].toUpperCase()];
+          }
+        } else {
+          collectorNumber = rawNum.toUpperCase();
+        }
+      }
     }
+  } else if (storeGameId === 'mtg') {
+    if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
+    const frac = /\b(\d{1,4})\/(\d{1,4})\b/.exec(rawNum);
+    if (frac) {
+      collectorNumber = frac[1];
+      printedTotalY = Number(frac[2]);
+    } else if (rawNum) {
+      collectorNumber = rawNum.replace(/^0+(\d)/, '$1').toUpperCase();
+    }
+  } else if (storeGameId === 'pokemon') {
+    if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
+    const frac = /\b([A-Z]{0,2}\d{1,3})\/([A-Z]{0,2}\d{1,3})\b/i.exec(rawNum);
+    if (frac) {
+      collectorNumber = frac[1].toUpperCase();
+      const total = parseInt(frac[2].replace(/\D/g, ''), 10);
+      if (!Number.isNaN(total)) printedTotalY = total;
+    } else if (rawNum) {
+      collectorNumber = rawNum.toUpperCase();
+    }
+  } else {
+    if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
+    if (rawNum) collectorNumber = rawNum.toUpperCase();
   }
-  return null;
+
+  return {
+    printedName: cardName,
+    canonicalEnglishName: String(rawCard?.enName || cardName).trim(),
+    nameConfidence,
+    confidence: confLabel,
+    footerConfidence: setCode ? 0.9 : 0.4,
+    passcode8Digit: rawCard?.passcode && /^\d{8}$/.test(String(rawCard.passcode).trim()) ? String(rawCard.passcode).trim() : null,
+    hpNumber: Number(rawCard?.hp) > 0 ? Number(rawCard.hp) : null,
+    setCode,
+    collectorNumber,
+    fullPrintedCode,
+    printedTotalY,
+    languageIso,
+    edition: normalizeEdition(storeGameId, rawCard?.edition),
+    observedFinish: String(rawCard?.finish || '').trim(),
+    matchedZones: {
+      ...(setCode ? { setCode: 'structured_ocr' } : {}),
+      ...(collectorNumber ? { collectorNumber: 'structured_ocr' } : {})
+    }
+  };
+}
+
+/**
+ * Compatibilità con /api/scanner/lookup-code
+ */
+function parseMultiRoiByGame(gameId, rawScan) {
+  if (rawScan && Array.isArray(rawScan.cards) && rawScan.cards.length > 0) {
+    return parseCardEntry(gameId, rawScan.cards[0]);
+  }
+  if (rawScan && ('cardName' in rawScan || ('setCode' in rawScan && !('multiRoiReadings' in rawScan)))) {
+    return parseCardEntry(gameId, rawScan);
+  }
+  const fixed = rawScan?.fixedAnchors || {};
+  const rois = rawScan?.multiRoiReadings || {};
+  return parseCardEntry(gameId, {
+    cardName: fixed.printedName || '',
+    enName: fixed.canonicalEnglishName || fixed.printedName || '',
+    setCode: rois.ygoSetStandard || rois.footerModernLeft || '',
+    collectorNumber: rois.ygoSetPendulum || rois.footerSecondary || '',
+    language: rawScan?.languageIsoGuess || 'it',
+    edition: rois.ygoEditionPre2014 || rois.ygoEditionPost2014 || '',
+    confidence: Number(fixed.nameConfidence) >= 0.85 ? 'high' : 'medium',
+    passcode: fixed.passcode8Digit || '',
+    hp: fixed.hpNumber || 0,
+    finish: rawScan?.observedFinishGuess || ''
+  });
 }
 
 function normalizeCardNameForCompare(name) {
@@ -231,11 +431,7 @@ function levenshteinDistance(a, b) {
   for (let i = 1; i <= s1.length; i++) {
     for (let j = 1; j <= s2.length; j++) {
       const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-      dp[i][j] = Math.min(
-        dp[i - 1][j] + 1,
-        dp[i][j - 1] + 1,
-        dp[i - 1][j - 1] + cost
-      );
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
     }
   }
   return dp[s1.length][s2.length];
@@ -252,8 +448,7 @@ function namesMatchFuzzy(ocrName, catalogName) {
   if (tokensA.length > 0 && tokensB.length > 0) {
     const setB = new Set(tokensB);
     const hits = tokensA.filter((t) => setB.has(t)).length;
-    const overlap = hits / Math.max(tokensA.length, tokensB.length);
-    if (overlap >= 0.6) return true;
+    if (hits / Math.max(tokensA.length, tokensB.length) >= 0.6) return true;
   }
 
   const maxLen = Math.max(na.length, nb.length);
@@ -273,13 +468,15 @@ function scoreAndSortSetsByCodeSimilarity(items, ocrSetCode, ocrCollectorNumber,
       const itemNum = String(collectorNumber || '').toUpperCase().trim();
       const itemFull = itemSet && itemNum ? `${itemSet}-${itemNum}` : itemSet || itemNum;
 
-      const prefixMatch = Boolean(targetSet && itemSet && itemSet === targetSet);
+      const exactMatch = Boolean(targetSet && itemSet === targetSet && (!targetNum || itemNum === targetNum));
+      const prefixMatch = Boolean(targetSet && itemSet && (itemSet === targetSet || itemSet.startsWith(targetSet) || targetSet.startsWith(itemSet)));
       const prefixDist = targetSet && itemSet ? levenshteinDistance(itemSet, targetSet) : 99;
       const fullCodeDist = targetFull && itemFull ? levenshteinDistance(itemFull, targetFull) : 99;
 
-      return { item, idx, prefixMatch, prefixDist, fullCodeDist };
+      return { item, idx, exactMatch, prefixMatch, prefixDist, fullCodeDist };
     })
     .sort((a, b) => {
+      if (a.exactMatch !== b.exactMatch) return a.exactMatch ? -1 : 1;
       if (a.prefixMatch !== b.prefixMatch) return a.prefixMatch ? -1 : 1;
       if (a.prefixDist !== b.prefixDist) return a.prefixDist - b.prefixDist;
       if (a.fullCodeDist !== b.fullCodeDist) return a.fullCodeDist - b.fullCodeDist;
@@ -287,272 +484,159 @@ function scoreAndSortSetsByCodeSimilarity(items, ocrSetCode, ocrCollectorNumber,
     });
 }
 
-/**
- * Normalizza sia il nuovo output OCR strutturato, sia l'output compatto Fast-Path, sia il formato esteso di lookup manuale
- */
-function parseMultiRoiByGame(gameId, rawScan) {
-  const isStructuredOcr = 'cardName' in rawScan || ('setCode' in rawScan && !('multiRoiReadings' in rawScan));
-  const isCompact = isStructuredOcr || 'ok' in rawScan || 'codeZoneA' in rawScan;
-
-  const printedName = isCompact
-    ? rawScan.cardName || rawScan.name || ''
-    : rawScan.fixedAnchors?.printedName || '';
-  const canonicalEnglishName = isCompact
-    ? rawScan.enName || rawScan.cardName || rawScan.name || ''
-    : rawScan.fixedAnchors?.canonicalEnglishName || printedName;
-
-  const rawConfLabel = typeof rawScan.confidence === 'string' ? rawScan.confidence.toLowerCase() : null;
-  const numericFromLabel = rawConfLabel === 'high' ? 0.95 : rawConfLabel === 'medium' ? 0.72 : rawConfLabel === 'low' ? 0.45 : null;
-  const nameConfidence = isCompact
-    ? (numericFromLabel !== null ? numericFromLabel : Number(rawScan.conf) || 0.9)
-    : Number(rawScan.fixedAnchors?.nameConfidence) || 0.9;
-  const confidenceLevel = rawConfLabel && ['high', 'medium', 'low'].includes(rawConfLabel)
-    ? rawConfLabel
-    : (nameConfidence >= 0.85 ? 'high' : nameConfidence >= 0.65 ? 'medium' : 'low');
-
-  const rawPasscode = isCompact
-    ? rawScan.passcode || ''
-    : rawScan.fixedAnchors?.passcode8Digit || '';
-  const rawHp = isCompact
-    ? Number(rawScan.hp) || 0
-    : Number(rawScan.fixedAnchors?.hpNumber) || 0;
-
-  const directSetCode = isStructuredOcr ? String(rawScan.setCode || '').trim() : '';
-  const directCollectorNum = isStructuredOcr ? String(rawScan.collectorNumber || '').trim() : '';
-  const combinedDirectCode = [directSetCode, directCollectorNum].filter(Boolean).join(directSetCode.includes('-') || !directCollectorNum ? '' : '-');
-
-  const zoneAText = isCompact
-    ? (rawScan.codeZoneA || combinedDirectCode || directSetCode || '')
-    : rawScan.multiRoiReadings?.ygoSetStandard || rawScan.multiRoiReadings?.footerModernLeft || '';
-  const zoneBText = isCompact
-    ? rawScan.codeZoneB || ''
-    : rawScan.multiRoiReadings?.ygoSetPendulum || rawScan.multiRoiReadings?.footerSecondary || '';
-  const edRaw = isCompact
-    ? rawScan.edText || ''
-    : `${rawScan.multiRoiReadings?.ygoEditionPre2014 || ''} ${rawScan.multiRoiReadings?.ygoEditionPost2014 || ''}`;
-
-  const result = {
-    printedName: printedName.trim(),
-    canonicalEnglishName: canonicalEnglishName.trim(),
-    nameConfidence: Math.max(0, Math.min(1, nameConfidence)),
-    confidence: confidenceLevel,
-    footerConfidence: 0.9,
-    passcode8Digit: null,
-    hpNumber: rawHp > 0 ? rawHp : null,
-    setCode: null,
-    collectorNumber: null,
-    printedTotalY: null,
-    languageIso: (isCompact ? (rawScan.language || rawScan.lang) : rawScan.languageIsoGuess) || 'it',
-    edition: 'Unlimited',
-    observedFinish: (isCompact ? rawScan.finish : rawScan.observedFinishGuess) || '',
-    matchedZones: {}
-  };
-
-  if (gameId === 'yugioh') {
-    const passMatch = /\b(\d{8})\b/.exec(`${rawPasscode} ${edRaw} ${zoneBText}`);
-    if (passMatch) {
-      result.passcode8Digit = passMatch[1];
-      result.matchedZones.passcode = '8-digit';
-    }
-
-    const setHit = scanOrderedRoiZones(
-      [
-        { id: 'standard', text: zoneAText },
-        { id: 'pendulum', text: zoneBText }
-      ],
-      /\b([A-Z0-9]{2,5})-(IT|EN|DE|FR|SP|PT|JP|AE|KR|[IEGFS])([A-Z]?\d{2,3})\b/i
-    );
-    if (setHit) {
-      const [prefix, langPart, numPart] = setHit.groups;
-      result.setCode = prefix.toUpperCase();
-      result.collectorNumber = numPart.toUpperCase();
-      result.fullPrintedCode = `${prefix.toUpperCase()}-${langPart.toUpperCase()}${numPart.toUpperCase()}`;
-      result.matchedZones.setCode = setHit.zoneId;
-
-      const langMap = { IT: 'it', I: 'it', EN: 'en', E: 'en', AE: 'en', DE: 'de', G: 'de', FR: 'fr', F: 'fr', SP: 'es', S: 'es', PT: 'pt', JP: 'ja', KR: 'ko' };
-      if (langMap[langPart.toUpperCase()]) {
-        result.languageIso = langMap[langPart.toUpperCase()];
-      }
-    } else if (directSetCode) {
-      const cleanSet = directSetCode.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-      if (cleanSet) {
-        result.setCode = cleanSet;
-        result.matchedZones.setCode = 'direct';
-      }
-      if (directCollectorNum) {
-        const numMatch = /^(IT|EN|DE|FR|SP|PT|JP|AE|KR|[IEGFS])?([A-Z]?\d{1,4})$/i.exec(directCollectorNum.trim());
-        if (numMatch) {
-          result.collectorNumber = numMatch[2].toUpperCase();
-          if (numMatch[1]) {
-            const langMap = { IT: 'it', I: 'it', EN: 'en', E: 'en', AE: 'en', DE: 'de', G: 'de', FR: 'fr', F: 'fr', SP: 'es', S: 'es', PT: 'pt', JP: 'ja', KR: 'ko' };
-            if (langMap[numMatch[1].toUpperCase()]) result.languageIso = langMap[numMatch[1].toUpperCase()];
-          }
-        } else {
-          result.collectorNumber = directCollectorNum.toUpperCase();
-        }
-      }
-    }
-
-    const edHit = scanOrderedRoiZones(
-      [{ id: 'edition', text: `${edRaw} ${zoneAText} ${zoneBText}` }],
-      /\b(1[ªa°]?\s*ed(izione|\.)?|1st\s*edition|limited\s*edition|edizione\s*limitata)\b/i
-    );
-    if (edHit) {
-      result.edition = /limit/i.test(edHit.fullMatch) ? 'Limited Edition' : '1st Edition';
-      result.matchedZones.edition = '1st/Lim';
-    }
-  } else if (gameId === 'mtg') {
-    const footerZones = [
-      { id: 'modern_left', text: zoneAText },
-      { id: 'mid_center', text: zoneBText }
-    ];
-    const m15Hit =
-      scanOrderedRoiZones(footerZones, /\b([A-Z0-9]{3})\s*[•·\-]\s*(EN|IT|FR|DE|ES|PT|JP)\b/i) ||
-      scanOrderedRoiZones(footerZones, /\b([A-Z0-9]{3})\s+(EN|IT|FR|DE|ES|PT|JP)\b/i);
-    if (m15Hit) {
-      result.setCode = m15Hit.groups[0].toUpperCase();
-      const l = m15Hit.groups[1].toUpperCase();
-      result.languageIso = l === 'JP' ? 'ja' : l.toLowerCase();
-      result.matchedZones.setCode = m15Hit.zoneId;
-    } else if (directSetCode) {
-      result.setCode = directSetCode.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-      result.matchedZones.setCode = 'direct';
-    }
-    const fracHit = scanOrderedRoiZones(footerZones, /\b(\d{1,4})\/(\d{1,4})\b/);
-    if (fracHit) {
-      result.collectorNumber = fracHit.groups[0];
-      result.printedTotalY = Number(fracHit.groups[1]);
-      result.matchedZones.collectorNumber = fracHit.zoneId;
-    } else {
-      const numHit = scanOrderedRoiZones(footerZones, /\b(\d{1,4})\b/);
-      if (numHit) result.collectorNumber = numHit.groups[0];
-      else if (directCollectorNum) result.collectorNumber = directCollectorNum.toUpperCase();
-    }
-    result.edition = 'Standard';
-  } else if (gameId === 'pokemon') {
-    const footerZones = [
-      { id: 'modern_left', text: zoneAText },
-      { id: 'classic_right', text: zoneBText }
-    ];
-    const promoHit = scanOrderedRoiZones(footerZones, /\b(SVP|SWSH|SM|XY|BW)\s*(\d{2,3})\b/i);
-    if (promoHit) {
-      result.setCode = promoHit.groups[0].toUpperCase();
-      result.collectorNumber = promoHit.groups[1];
-      result.matchedZones.footer = 'promo';
-    } else {
-      const svHit = scanOrderedRoiZones(footerZones, /\b([A-Z0-9]{2,5})\s+(IT|EN|FR|DE|ES|JP)\b/i);
-      if (svHit) {
-        result.setCode = svHit.groups[0].toUpperCase();
-        const l = svHit.groups[1].toUpperCase();
-        result.languageIso = l === 'JP' ? 'ja' : l.toLowerCase();
-        result.matchedZones.setCode = svHit.zoneId;
-      } else if (directSetCode) {
-        result.setCode = directSetCode.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-        result.matchedZones.setCode = 'direct';
-      }
-      const fracHit = scanOrderedRoiZones(footerZones, /\b([A-Z]{0,2}\d{1,3})\/([A-Z]{0,2}\d{1,3})\b/i);
-      if (fracHit) {
-        result.collectorNumber = fracHit.groups[0].toUpperCase();
-        const numY = parseInt(fracHit.groups[1].replace(/\D/g, ''), 10);
-        if (!Number.isNaN(numY)) result.printedTotalY = numY;
-        result.matchedZones.fraction = fracHit.zoneId;
-      } else if (directCollectorNum) {
-        result.collectorNumber = directCollectorNum.toUpperCase();
-      }
-    }
-    result.edition = 'Unlimited';
-  }
-
-  return result;
+function conceptMatchesOcrName(concept, ocrName) {
+  if (!ocrName || !concept) return true;
+  const candidates = [concept.canonicalName, ...Object.values(concept.localizedNames || {})].filter(Boolean);
+  if (candidates.length === 0) return true;
+  return candidates.some((cName) => namesMatchFuzzy(ocrName, cName));
 }
 
-/**
- * Estrazione Vision Fast-Path con Gemini 3.8 Flash / Gemini 4 Hydrogen + prompt OCR anti-confusione
- */
 async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh', geminiApiKey }) {
-  if (!geminiApiKey) {
-    throw new Error(
-      'GEMINI_KEY_MISSING: Configura la tua API Key di Google AI Studio nella scheda Config per attivare lo scanner.'
+  const img = stripDataUrlPrefix(imageBase64);
+  if (!img.data) {
+    throw createScannerError(
+      'EMPTY_IMAGE',
+      'Immagine vuota o non valida.',
+      'Il campo imageBase64 è vuoto dopo la rimozione del prefisso data:image/...;base64,.',
+      400
     );
   }
 
-  const mod = registry.getModule(activeGameId);
+  const resolvedApiKey = String(process.env.GEMINI_API_KEY || geminiApiKey || '').trim();
+  if (!resolvedApiKey) {
+    throw createScannerError(
+      'MISSING_API_KEY',
+      'API Key Gemini mancante.',
+      'Imposta process.env.GEMINI_API_KEY o salva la chiave tramite /api/scanner/set-gemini-key.',
+      400
+    );
+  }
 
-  const prompt =
-    `Card OCR (${mod.displayName}). Ignore effect/lore box completely. ` +
-    `Extract separately: cardName (printed title), enName (English name if known), setCode (set prefix only, e.g. LDS2, LOB, M21, SV04), ` +
-    `collectorNumber (e.g. IT001, 001, 123/198), codeZoneB (pendulum/secondary code if any), language, confidence (high|medium|low), ` +
-    `bottom-left 8-digit YGO passcode, 1st Edition text, Pokemon HP, and foil finish.`;
+  const promptGameId = normalizePromptGameId(activeGameId);
+  const storeGameId = normalizeStoreGameId(activeGameId);
+  const { systemInstruction, userPrompt } = buildGeminiPrompts(promptGameId);
 
-  const ai = getGeminiClient(geminiApiKey);
-  const img = stripDataUrlPrefix(imageBase64);
-
-  const { response, modelUsed } = await createFastInteractionWithFallback(ai, {
-    system_instruction: OCR_SYSTEM_INSTRUCTION,
-    input: [
-      { type: 'text', text: prompt },
-      {
-        type: 'image',
-        data: img.data,
-        mime_type: img.mimeType,
-        resolution: 'high'
+  const responseJson = await postGeminiGenerateContent({
+    apiKey: resolvedApiKey,
+    model: GEMINI_MODEL,
+    body: {
+      systemInstruction: {
+        parts: [{ text: systemInstruction }]
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: userPrompt },
+            {
+              inlineData: {
+                mimeType: img.mimeType,
+                data: img.data
+              }
+            }
+          ]
+        }
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: 0.1
       }
-    ],
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: ULTRA_FAST_SCHEMA
     }
   });
 
-  const rawText = String(response.output_text || '{}').trim();
+  const parts = responseJson?.candidates?.[0]?.content?.parts || [];
+  const rawText = parts.map((p) => p.text || '').join('').trim();
+  if (!rawText) {
+    const blockReason = responseJson?.promptFeedback?.blockReason || responseJson?.candidates?.[0]?.finishReason || 'EMPTY_CONTENT';
+    throw createScannerError(
+      'GEMINI_EMPTY_RESPONSE',
+      'Gemini non ha restituito testo OCR.',
+      `Motivo: ${blockReason}`,
+      502
+    );
+  }
+
   const cleanedText = rawText
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  let rawScan;
+
+  let parsedPayload;
   try {
-    rawScan = JSON.parse(cleanedText);
-  } catch (e) {
-    const m = cleanedText.match(/\{[\s\S]*\}/);
-    if (m) {
-      rawScan = JSON.parse(m[0]);
+    parsedPayload = JSON.parse(cleanedText);
+  } catch (parseErr) {
+    const match = cleanedText.match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        parsedPayload = JSON.parse(match[0]);
+      } catch (innerErr) {
+        throw createScannerError(
+          'GEMINI_JSON_PARSE_ERROR',
+          'Risposta JSON di Gemini non valida.',
+          `${innerErr.message} | Raw: ${cleanedText.slice(0, 200)}`,
+          502
+        );
+      }
     } else {
-      throw new Error(`Risposta OCR non in formato JSON valido: ${e.message}`);
+      throw createScannerError(
+        'GEMINI_JSON_PARSE_ERROR',
+        'Risposta Gemini non in formato JSON.',
+        `${parseErr.message} | Raw: ${cleanedText.slice(0, 200)}`,
+        502
+      );
     }
   }
 
-  if (!rawScan || rawScan.ok === false) {
-    throw new Error('Carta non visibile chiaramente. Avvicina o metti a fuoco e riprova.');
+  const rawCards = Array.isArray(parsedPayload?.cards)
+    ? parsedPayload.cards
+    : parsedPayload?.cardName
+      ? [parsedPayload]
+      : [];
+
+  if (rawCards.length === 0) {
+    throw createScannerError(
+      'NO_CARD_DETECTED',
+      'Nessuna carta rilevata nell\'immagine.',
+      'Gemini ha restituito un array "cards" vuoto.',
+      422
+    );
   }
 
-  const parsedFields = parseMultiRoiByGame(activeGameId, rawScan);
-  parsedFields.modelUsed = modelUsed;
+  const parsedCards = rawCards.slice(0, 3).map((c) => parseCardEntry(storeGameId, c));
+  const primary = parsedCards[0];
+  primary.modelUsed = GEMINI_MODEL;
+  primary.detectedCards = parsedCards;
 
-  // Vettore sintetico leggero per firma finitura
-  const finishStr = String(parsedFields.observedFinish || '').toLowerCase();
+  if (!primary.printedName && !primary.setCode) {
+    throw createScannerError(
+      'UNREADABLE_CARD',
+      'Impossibile leggere nome e codice set della carta.',
+      'Sia cardName che setCode risultano vuoti nella risposta OCR.',
+      422
+    );
+  }
+
   const roiSignature = [
-    finishStr.includes('ultra') || finishStr.includes('qcr') ? 0.9 : 0.1,
-    finishStr.includes('secret') || finishStr.includes('ghost') || finishStr.includes('rare') ? 0.9 : 0.1,
-    finishStr.includes('foil') || finishStr.includes('holo') || finishStr.includes('rare') ? 0.85 : 0.1,
-    finishStr.includes('reverse') ? 0.9 : 0.0,
-    finishStr.includes('ultimate') || finishStr.includes('ghost') ? 0.9 : 0.0,
-    parsedFields.edition.includes('1') ? 0.9 : 0.1
+    primary.edition.includes('1') ? 0.9 : 0.1,
+    primary.confidence === 'high' ? 0.9 : 0.4,
+    0.1,
+    0.0,
+    0.0,
+    primary.edition.includes('1') ? 0.9 : 0.1
   ];
 
   return {
-    extracted: parsedFields,
+    extracted: primary,
     roiSignature
   };
 }
 
-/**
- * Worker ASINCRONO con debounce di inattività (4.5s) per arricchire i prezzi CardTrader
- * solo quando la raffica di scatti si ferma, lasciando il 100% di CPU e rete allo scanner!
- */
 const pendingCardTraderJobs = new Map();
 let cardTraderFlushTimer = null;
+
+function storeHasVariant(store, variantId) {
+  return Boolean(store && store.data && store.data.variants && store.data.variants[variantId]);
+}
 
 function scheduleAsyncCardTraderEnrichment(variantsToRefresh, langLabel, catalogStore, helpers) {
   if (!helpers?.fetchCardTraderPrice || !Array.isArray(variantsToRefresh) || variantsToRefresh.length === 0) {
@@ -600,36 +684,19 @@ function scheduleAsyncCardTraderEnrichment(variantsToRefresh, langLabel, catalog
           };
           changed = true;
         }
-      } catch (e) {}
+      } catch (_) {}
     }
     if (changed && jobs[0]?.catalogStore) jobs[0].catalogStore.save();
   }, 4500);
 }
 
-function storeHasVariant(store, variantId) {
-  return Boolean(store && store.data && store.data.variants && store.data.variants[variantId]);
-}
-
-function conceptMatchesOcrName(concept, ocrName) {
-  if (!ocrName || !concept) return true;
-  const candidates = [
-    concept.canonicalName,
-    ...Object.values(concept.localizedNames || {})
-  ].filter(Boolean);
-  if (candidates.length === 0) return true;
-  return candidates.some((cName) => namesMatchFuzzy(ocrName, cName));
-}
-
-/**
- * Idratazione rapida metadati (< 200ms con Keep-Alive + Cache RAM, ZERO chiamate bloccanti a CardTrader!)
- */
 async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
+  const storeGameId = normalizeStoreGameId(gameId);
   const langIso = LANGUAGE_MAP[extracted.languageIso] ? extracted.languageIso : 'it';
   const ocrName = extracted.canonicalEnglishName || extracted.printedName;
 
-  // Fast-Check: se Livello 1 (setCode + collectorNumber) è GIÀ nel DB locale, verifica comunque il controllo incrociato Nome <-> SetCode!
   const preCheck = catalogStore.querySlotsThreeLevels({
-    gameId,
+    gameId: storeGameId,
     setCode: extracted.setCode,
     collectorNumber: extracted.collectorNumber,
     totalY: extracted.printedTotalY,
@@ -637,6 +704,7 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
     passcode: extracted.passcode8Digit,
     hp: extracted.hpNumber
   });
+
   if (preCheck.level === 1 && preCheck.slots.length > 0 && preCheck.slots[0].variants.length > 0) {
     if (conceptMatchesOcrName(preCheck.slots[0].concept, ocrName)) {
       return;
@@ -645,7 +713,7 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
     extracted.printDoubt = true;
   }
 
-  if (gameId === 'yugioh') {
+  if (storeGameId === 'yugioh') {
     let ygoCard = null;
     if (extracted.passcode8Digit) {
       const byId = await fetchHttpsJsonCached(
@@ -653,22 +721,30 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       );
       if (byId?.data?.[0]) ygoCard = byId.data[0];
     }
-    if (!ygoCard && extracted.canonicalEnglishName) {
+    if (!ygoCard && ocrName) {
       const byName = await fetchHttpsJsonCached(
-        `https://db.ygoprodeck.com/api/v7/cardinfo.php?name=${encodeURIComponent(extracted.canonicalEnglishName)}`
+        `https://db.ygoprodeck.com/api/v7/cardinfo.php?name=${encodeURIComponent(ocrName)}`
       );
       if (byName?.data?.[0]) ygoCard = byName.data[0];
     }
-    if (!ygoCard && (extracted.canonicalEnglishName || extracted.printedName)) {
-      const candidateName = extracted.canonicalEnglishName || extracted.printedName;
-      const firstToken = candidateName.split(/\s+/).filter((w) => w.length > 3)[0];
-      if (firstToken) {
-        const fuzzy = await fetchHttpsJsonCached(
-          `https://db.ygoprodeck.com/api/v7/cardinfo.php?fname=${encodeURIComponent(firstToken)}`
-        );
-        if (fuzzy?.data?.[0]) {
-          const bestByName = fuzzy.data.find((c) => namesMatchFuzzy(candidateName, c.name)) || fuzzy.data[0];
-          ygoCard = bestByName;
+    if (!ygoCard && ocrName) {
+      const fuzzyFull = await fetchHttpsJsonCached(
+        `https://db.ygoprodeck.com/api/v7/cardinfo.php?fname=${encodeURIComponent(ocrName)}`
+      );
+      if (fuzzyFull?.data?.[0]) {
+        ygoCard = fuzzyFull.data.find((c) => namesMatchFuzzy(ocrName, c.name)) || fuzzyFull.data[0];
+      } else {
+        const longestToken = ocrName
+          .split(/\s+/)
+          .filter((w) => w.length >= 3)
+          .sort((a, b) => b.length - a.length)[0];
+        if (longestToken) {
+          const fuzzyToken = await fetchHttpsJsonCached(
+            `https://db.ygoprodeck.com/api/v7/cardinfo.php?fname=${encodeURIComponent(longestToken)}`
+          );
+          if (fuzzyToken?.data?.[0]) {
+            ygoCard = fuzzyToken.data.find((c) => namesMatchFuzzy(ocrName, c.name)) || fuzzyToken.data[0];
+          }
         }
       }
     }
@@ -681,8 +757,6 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       const baseCmPrice = Number(ygoCard.card_prices?.[0]?.cardmarket_price) || 0;
 
       let targetSets = ygoCard.card_sets || [];
-      let foundExactSetInApi = false;
-      let hasCloseSetMatch = false;
       if (extracted.setCode && targetSets.length > 0) {
         const exactSetMatches = targetSets.filter((cs) => {
           const p = mod.expansionPolicy.parseSetCode(cs.set_code || '');
@@ -691,53 +765,19 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
             String(p.collectorNumber).replace(/^0+/, '') === String(extracted.collectorNumber).replace(/^0+/, '');
           return p.setCode === extracted.setCode && numMatch;
         });
+
         if (exactSetMatches.length > 0) {
           targetSets = exactSetMatches;
-          foundExactSetInApi = true;
         } else {
-          // Errore OCR di 1-2 caratteri nel setCode o collectorNumber: ordina per prefisso set / Levenshtein minimo
           const scored = scoreAndSortSetsByCodeSimilarity(
             targetSets,
             extracted.setCode,
             extracted.collectorNumber,
             (cs) => mod.expansionPolicy.parseSetCode(cs.set_code || '')
           );
-          hasCloseSetMatch = scored[0] && (scored[0].prefixMatch || scored[0].prefixDist <= 2);
           targetSets = scored.slice(0, 3).map((s) => s.item);
           extracted.printDoubt = true;
         }
-      }
-
-      // Se il codice set letto sulla carta (es. nuova espansione 2026) non è ancora su YGOPRODeck e non ha match vicini,
-      // registra lo slot esatto di Livello 1 solo se il Passcode 8 cifre conferma la carta!
-      if (!foundExactSetInApi && !hasCloseSetMatch && extracted.passcode8Digit && extracted.setCode && extracted.collectorNumber) {
-        const fallbackRarity = extracted.observedFinish && extracted.observedFinish !== 'Normal'
-          ? extracted.observedFinish
-          : 'Common';
-        catalogStore.upsertCatalogChain({
-          game: 'yugioh',
-          name: extracted.printedName || ygoCard.name,
-          englishName: ygoCard.name,
-          passcode: String(ygoCard.id || extracted.passcode8Digit || ''),
-          expansion: `${extracted.setCode} Edition`,
-          expansionCode: extracted.setCode,
-          collectorNumber: extracted.collectorNumber,
-          code: extracted.fullPrintedCode || `${extracted.setCode}-${langIso.toUpperCase()}${extracted.collectorNumber}`,
-          rarity: fallbackRarity,
-          finish: inferFinishFromRarity(fallbackRarity),
-          edition: extracted.edition || '1st Edition',
-          cardType: ygoCard.type,
-          attribute: ygoCard.attribute,
-          level: ygoCard.level,
-          atk: ygoCard.atk,
-          def: ygoCard.def,
-          archetype: ygoCard.archetype,
-          imageUrl: imgSmall,
-          imageUrlLarge: imgLarge,
-          cmMin: baseCmPrice > 0 ? Number((baseCmPrice * 0.9).toFixed(2)) : 0,
-          cmTrend: baseCmPrice,
-          languageIso: langIso
-        });
       }
 
       for (const cs of targetSets.slice(0, 12)) {
@@ -773,7 +813,7 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       }
       catalogStore.save();
     }
-  } else if (gameId === 'mtg') {
+  } else if (storeGameId === 'mtg') {
     let scryfallPrints = [];
     if (extracted.setCode && extracted.collectorNumber) {
       const cleanNum = String(extracted.collectorNumber).replace(/^0+(\d)/, '$1');
@@ -781,7 +821,10 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
         `https://api.scryfall.com/cards/${encodeURIComponent(extracted.setCode.toLowerCase())}/${encodeURIComponent(cleanNum)}`
       );
       if (cardObj && cardObj.object === 'card') {
-        const nameMatches = !ocrName || namesMatchFuzzy(ocrName, cardObj.name) || namesMatchFuzzy(ocrName, cardObj.printed_name);
+        const nameMatches =
+          !ocrName ||
+          namesMatchFuzzy(ocrName, cardObj.name) ||
+          namesMatchFuzzy(ocrName, cardObj.printed_name);
         if (nameMatches) {
           scryfallPrints = [cardObj];
         } else {
@@ -792,14 +835,15 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
         extracted.printDoubt = true;
       }
     }
+
     if (scryfallPrints.length === 0 && ocrName) {
-      const qParts = [`"${ocrName}"`];
+      let searchRes = null;
       if (extracted.collectorNumber && !extracted.crossCheckMismatch) {
-        qParts.push(`cn:${String(extracted.collectorNumber).replace(/^0+(\d)/, '$1')}`);
+        const q = `"${ocrName}" cn:${String(extracted.collectorNumber).replace(/^0+(\d)/, '$1')}`;
+        searchRes = await fetchHttpsJsonCached(
+          `https://api.scryfall.com/cards/search?unique=prints&q=${encodeURIComponent(q)}`
+        );
       }
-      let searchRes = await fetchHttpsJsonCached(
-        `https://api.scryfall.com/cards/search?unique=prints&q=${encodeURIComponent(qParts.join(' '))}`
-      );
       if (!Array.isArray(searchRes?.data) || searchRes.data.length === 0) {
         searchRes = await fetchHttpsJsonCached(
           `https://api.scryfall.com/cards/search?unique=prints&q=${encodeURIComponent(`"${ocrName}"`)}`
@@ -807,12 +851,6 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       }
       if (Array.isArray(searchRes?.data)) {
         scryfallPrints = searchRes.data;
-        if (extracted.printedTotalY) {
-          const filteredByDenom = scryfallPrints.filter(
-            (c) => Number(c.card_count || 0) === Number(extracted.printedTotalY)
-          );
-          if (filteredByDenom.length > 0) scryfallPrints = filteredByDenom;
-        }
         if (extracted.setCode && scryfallPrints.length > 1) {
           scryfallPrints = scoreAndSortSetsByCodeSimilarity(
             scryfallPrints,
@@ -823,12 +861,13 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
         }
       }
     }
-    for (const sc of scryfallPrints.slice(0, 8)) {
+
+    for (const sc of scryfallPrints.slice(0, 6)) {
       const imgs = sc.image_uris || sc.card_faces?.[0]?.image_uris || {};
       const finishes = Array.isArray(sc.finishes) && sc.finishes.length > 0 ? sc.finishes : ['nonfoil', 'foil'];
       for (const fin of finishes) {
         const finishLabel = fin === 'foil' ? 'Foil' : fin === 'etched' ? 'Etched Foil' : 'Normale (Non-Foil)';
-        const eur = Number(fin === 'foil' ? (sc.prices?.eur_foil || sc.prices?.eur || 0) : (sc.prices?.eur || 0));
+        const eur = Number(fin === 'foil' ? sc.prices?.eur_foil || sc.prices?.eur || 0 : sc.prices?.eur || 0);
         catalogStore.upsertCatalogChain({
           game: 'mtg',
           name: extracted.printedName || sc.printed_name || sc.name,
@@ -851,10 +890,8 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       }
     }
     catalogStore.save();
-  } else if (gameId === 'pokemon') {
-    const qName = (extracted.canonicalEnglishName || extracted.printedName || '')
-      .replace(/\s+(ex|EX|GX|V|VMAX|VSTAR)$/i, '')
-      .trim();
+  } else if (storeGameId === 'pokemon') {
+    const qName = (ocrName || '').replace(/\s+(ex|EX|GX|V|VMAX|VSTAR)$/i, '').trim();
     if (qName) {
       let list = await fetchHttpsJsonCached(`https://api.tcgdex.net/v2/en/cards?name=${encodeURIComponent(qName)}`);
       if (Array.isArray(list) && list.length > 0) {
@@ -863,12 +900,14 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
           const byNum = list.filter((c) => String(c.localId || '').replace(/^0+(\d)/, '$1') === cleanX);
           if (byNum.length > 0) list = byNum;
         }
-        // Fetch card details in PARALLEL instead of sequential loop!
-        let details = (await Promise.all(
-          list.slice(0, 8).map((item) =>
-            fetchHttpsJsonCached(`https://api.tcgdex.net/v2/en/cards/${encodeURIComponent(item.id)}`)
+        let details = (
+          await Promise.all(
+            list.slice(0, 8).map((item) =>
+              fetchHttpsJsonCached(`https://api.tcgdex.net/v2/en/cards/${encodeURIComponent(item.id)}`)
+            )
           )
-        )).filter(Boolean);
+        ).filter(Boolean);
+
         if (extracted.setCode && details.length > 1) {
           details = scoreAndSortSetsByCodeSimilarity(
             details,
@@ -877,11 +916,9 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
             (d) => ({ setCode: (d.set?.id || '').toUpperCase(), collectorNumber: String(d.localId || '') })
           ).map((s) => s.item);
         }
+
         for (const detail of details.slice(0, 5)) {
           const setTotal = detail.set?.cardCount?.official || null;
-          if (extracted.printedTotalY && setTotal && Number(setTotal) !== Number(extracted.printedTotalY)) continue;
-          if (extracted.hpNumber && detail.hp && Number(detail.hp) !== Number(extracted.hpNumber)) continue;
-
           const imgBase = detail.image || '';
           const cm = detail.pricing?.cardmarket || {};
           const variantsMap = detail.variants || { normal: true, holo: true, reverse: true };
@@ -928,14 +965,15 @@ async function resolveCandidatesAndConfidenceBand({
   catalogStore,
   helpers
 }) {
+  const storeGameId = normalizeStoreGameId(activeGameId);
   const langIso = LANGUAGE_MAP[extracted.languageIso] ? extracted.languageIso : 'it';
   const langMeta = LANGUAGE_MAP[langIso];
   const ocrName = extracted.canonicalEnglishName || extracted.printedName;
 
-  await hydrateExternalCandidatesFast(extracted, activeGameId, catalogStore);
+  await hydrateExternalCandidatesFast(extracted, storeGameId, catalogStore);
 
   let dbQuery = catalogStore.querySlotsThreeLevels({
-    gameId: activeGameId,
+    gameId: storeGameId,
     setCode: extracted.setCode,
     collectorNumber: extracted.collectorNumber,
     totalY: extracted.printedTotalY,
@@ -944,17 +982,16 @@ async function resolveCandidatesAndConfidenceBand({
     hp: extracted.hpNumber
   });
 
-  // Controllo incrociato Nome <-> Codice Set: verifica che lo slot trovato corrisponda al nome letto dall'OCR
+  // Controllo incrociato Nome <-> Codice Set: se il setCode appartiene a una carta diversa, cerca per cardName
   if (ocrName && dbQuery.slots.length > 0) {
     const matchingSlots = dbQuery.slots.filter((s) => conceptMatchesOcrName(s.concept, ocrName));
     if (matchingSlots.length > 0) {
       dbQuery.slots = matchingSlots;
     } else {
-      // Il setCode puntava a una carta diversa! Risolvi tramite cardName ignorando setCode/collectorNumber
       extracted.crossCheckMismatch = true;
       extracted.printDoubt = true;
       dbQuery = catalogStore.querySlotsThreeLevels({
-        gameId: activeGameId,
+        gameId: storeGameId,
         setCode: null,
         collectorNumber: null,
         totalY: extracted.printedTotalY,
@@ -965,7 +1002,7 @@ async function resolveCandidatesAndConfidenceBand({
     }
   }
 
-  // Ordina gli slot per prefisso set (es. LDS2-) o distanza di Levenshtein minima rispetto al codice letto dall'OCR
+  // Ordina gli slot per prefisso set / distanza di Levenshtein minima rispetto al setCode letto
   if (dbQuery.slots.length > 1 && extracted.setCode) {
     dbQuery.slots = scoreAndSortSetsByCodeSimilarity(
       dbQuery.slots,
@@ -975,12 +1012,17 @@ async function resolveCandidatesAndConfidenceBand({
     ).map((s) => s.item);
   }
 
-  // Nessuno slot trovato: invece di andare in errore duro, restituisci confidence: 'low' e candidates: []
   if (dbQuery.slots.length === 0) {
+    const label = extracted.printedName || extracted.setCode || 'Sconosciuta';
+    const detailMsg = `Nessuna corrispondenza trovata in catalogo/API per gameId="${storeGameId}", cardName="${extracted.printedName || ''}", setCode="${extracted.setCode || ''}", collectorNumber="${extracted.collectorNumber || ''}".`;
     return {
+      ok: false,
+      errorCode: 'CARD_NOT_FOUND',
+      message: `Carta "${label}" non trovata nel catalogo.`,
+      detail: detailMsg,
       confidenceBand: 'C',
       confidence: 'low',
-      bandReason: `Carta "${extracted.printedName || extracted.setCode || 'Sconosciuta'}" non trovata con certezza — seleziona manualmente.`,
+      bandReason: `Carta "${label}" non trovata nel catalogo — seleziona manualmente.`,
       preselectedVariantId: null,
       roiSignature,
       language: langMeta.label,
@@ -996,7 +1038,7 @@ async function resolveCandidatesAndConfidenceBand({
           hpNumber: extracted.hpNumber || null
         },
         degradationLevel: 3,
-        degradationLabel: 'Livello 3 • Nessun match esatto',
+        degradationLabel: 'Livello 3 • Carta non trovata nel catalogo',
         matchedZones: extracted.matchedZones || {},
         modelUsed: extracted.modelUsed || GEMINI_MODEL,
         slotCandidates: [],
@@ -1060,7 +1102,6 @@ async function resolveCandidatesAndConfidenceBand({
   const primarySlot = slotCandidates[0];
   const primaryVariants = primarySlot.variants;
 
-  // Avvia in background l'arricchimento CardTrader SENZA far aspettare l'utente!
   scheduleAsyncCardTraderEnrichment(primaryVariants, langMeta.label, catalogStore, helpers);
 
   let confidenceBand = 'C';
@@ -1077,7 +1118,7 @@ async function resolveCandidatesAndConfidenceBand({
     confidenceBand = 'A';
     bandReason = 'Livello 1 • Slot e variante univoci nel DB.';
   } else if (!hasPrintDoubt && degradationLevel === 1 && primarySlot) {
-    const roiMatch = catalogStore.findRoiMatchedVariant(primarySlot.slotId, roiSignature, activeGameId);
+    const roiMatch = catalogStore.findRoiMatchedVariant(primarySlot.slotId, roiSignature, storeGameId);
     const archivedVar = primaryVariants.find((v) => v.ownedInArchive);
     if (roiMatch) {
       confidenceBand = 'B';
@@ -1103,22 +1144,22 @@ async function resolveCandidatesAndConfidenceBand({
     : confidenceBand === 'A'
       ? 'high'
       : confidenceBand === 'B'
-        ? (extracted.confidence === 'low' ? 'low' : 'medium')
-        : (extracted.confidence || 'medium');
+        ? extracted.confidence === 'low'
+          ? 'low'
+          : 'medium'
+        : extracted.confidence || 'medium';
 
   const returnedCandidates = hasPrintDoubt
-    ? (slotCandidates.length > 1
-        ? slotCandidates.slice(0, 3).map((s) => s.variants[0]).filter(Boolean)
-        : primaryVariants.slice(0, 3))
+    ? slotCandidates.length > 1
+      ? slotCandidates.slice(0, 3).map((s) => s.variants[0]).filter(Boolean)
+      : primaryVariants.slice(0, 3)
     : primaryVariants;
-
-  const nameConfPct = Math.round((extracted.nameConfidence || 0.88) * 100);
 
   const confirmationReport = {
     cardIdentity: {
       name: primaryVariants[0]?.name || extracted.printedName || extracted.canonicalEnglishName,
       canonicalName: primaryVariants[0]?.englishName || extracted.canonicalEnglishName,
-      confidencePct: nameConfPct,
+      confidencePct: Math.round((extracted.nameConfidence || 0.88) * 100),
       confidenceState: resolvedConfidence,
       passcode8Digit: extracted.passcode8Digit || null,
       hpNumber: extracted.hpNumber || null
@@ -1136,6 +1177,7 @@ async function resolveCandidatesAndConfidenceBand({
   };
 
   return {
+    ok: true,
     confidenceBand,
     confidence: resolvedConfidence,
     bandReason,
