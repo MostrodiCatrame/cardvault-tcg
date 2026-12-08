@@ -16,8 +16,10 @@ const https = require('https');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
 
-const GEMINI_MODEL = String(process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
-const GEMINI_MODEL_CHAIN = [{ model: GEMINI_MODEL }];
+const GEMINI_MODEL = String(process.env.GEMINI_MODEL || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash';
+const GEMINI_MODEL_CHAIN = Array.from(
+  new Set([GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash'])
+).map((model) => ({ model }));
 
 const externalHttpCache = new Map();
 const HTTP_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -516,33 +518,53 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
   const storeGameId = normalizeStoreGameId(activeGameId);
   const { systemInstruction, userPrompt } = buildGeminiPrompts(promptGameId);
 
-  const responseJson = await postGeminiGenerateContent({
-    apiKey: resolvedApiKey,
-    model: GEMINI_MODEL,
-    body: {
-      systemInstruction: {
-        parts: [{ text: systemInstruction }]
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: userPrompt },
-            {
-              inlineData: {
-                mimeType: img.mimeType,
-                data: img.data
-              }
+  const requestBody = {
+    systemInstruction: {
+      parts: [{ text: systemInstruction }]
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: userPrompt },
+          {
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.data
             }
-          ]
-        }
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.1
+          }
+        ]
       }
+    ],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      temperature: 0.1
     }
-  });
+  };
+
+  let responseJson = null;
+  let modelUsed = GEMINI_MODEL;
+  let lastModelErr = null;
+  for (const entry of GEMINI_MODEL_CHAIN) {
+    try {
+      responseJson = await postGeminiGenerateContent({
+        apiKey: resolvedApiKey,
+        model: entry.model,
+        body: requestBody
+      });
+      modelUsed = entry.model;
+      break;
+    } catch (err) {
+      lastModelErr = err;
+      if (err?.errorCode === 'GEMINI_HTTP_404') {
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!responseJson) {
+    throw lastModelErr;
+  }
 
   const parts = responseJson?.candidates?.[0]?.content?.parts || [];
   const rawText = parts.map((p) => p.text || '').join('').trim();
@@ -604,7 +626,7 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
 
   const parsedCards = rawCards.slice(0, 3).map((c) => parseCardEntry(storeGameId, c));
   const primary = parsedCards[0];
-  primary.modelUsed = GEMINI_MODEL;
+  primary.modelUsed = modelUsed;
   primary.detectedCards = parsedCards;
 
   if (!primary.printedName && !primary.setCode) {
