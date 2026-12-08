@@ -520,6 +520,7 @@ function readJsonBody(req, maxBytes = 25 * 1024 * 1024) {
 }
 
 function sendJson(res, statusCode, payload) {
+  if (!res || res.headersSent || res.writableEnded) return;
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(payload));
 }
@@ -1054,8 +1055,11 @@ async function handleScannerRequest(req, res, ctx) {
       runtimeGeminiApiKey = apiKey;
       await dbClient.setKv('gemini_api_key', apiKey);
       sendJson(res, 200, { success: true, geminiConfigured: !!getSavedGeminiKey() });
+      return true;
     } catch (err) {
-      sendJson(res, 400, { success: false, error: err.message });
+      if (!res.headersSent) {
+        sendJson(res, 400, { success: false, error: err.message });
+      }
     }
     return true;
   }
@@ -1138,6 +1142,7 @@ async function handleScannerRequest(req, res, ctx) {
         ...resolution,
         autoCommitted
       });
+      return true;
     } catch (err) {
       const errorCode = err?.errorCode || (String(err?.message || '').startsWith('GEMINI_KEY_MISSING') ? 'MISSING_API_KEY' : 'SCAN_ERROR');
       const status =
@@ -1145,17 +1150,19 @@ async function handleScannerRequest(req, res, ctx) {
         (errorCode === 'MISSING_API_KEY' || errorCode === 'EMPTY_IMAGE' ? 400 : errorCode === 'GEMINI_RATE_LIMIT' ? 503 : 500);
       const message = err?.message || 'Errore sconosciuto durante la scansione';
       const detail = err?.detail || (err?.cause?.message && err.cause.message !== message ? `${message} (${err.cause.message})` : message);
-      sendJson(res, status, {
-        success: false,
-        ok: false,
-        errorCode,
-        code: errorCode,
-        message,
-        error: message,
-        detail,
-        errorDetail: detail,
-        details: detail
-      });
+      if (!res.headersSent) {
+        sendJson(res, status, {
+          success: false,
+          ok: false,
+          errorCode,
+          code: errorCode,
+          message,
+          error: message,
+          detail,
+          errorDetail: detail,
+          details: detail
+        });
+      }
     }
     return true;
   }

@@ -1960,7 +1960,7 @@ const server = http.createServer(async (req, res) => {
       getStoredPortfolio,
       saveAllStores
     });
-    if (handled) return;
+    if (handled || res.headersSent) return;
   }
 
   // Static File Serving
