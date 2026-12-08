@@ -2,7 +2,7 @@
   "version": 1,
   "gameId": "yugioh",
   "format": "Advanced TCG",
-  "updatedAt": "2026-12-04T22:04:43.284Z",
+  "updatedAt": "2026-12-08T14:35:00.000Z",
   "decks": [
     {
       "deckId": "ygo_yubel_fiendsmith",
@@ -5742,6 +5742,1362 @@
             "passcode": "83326048",
             "qty": 3,
             "estPriceEur": 0.9
+          }
+        ]
+      }
+    },
+    {
+      "deckId": "ygo_white_forest_azamina",
+      "gameId": "yugioh",
+      "name": "White Forest Azamina",
+      "tier": "Rogue / Synchro",
+      "metaSharePct": 3.8,
+      "format": "Advanced TCG",
+      "sections": {
+        "main": [
+          {
+            "canonicalName": "Astellar of the White Forest",
+            "passcode": "",
+            "qty": 3,
+            "estPriceEur": 24
+          },
+          {
+            "canonicalName": "Elzette of the White Forest",
+            "passcode": "",
+            "qty": 3,
+            "estPriceEur": 26
+          },
+          {
+            "canonicalName": "Silvy of the White Forest",
+            "passcode": "",
+            "qty": 3,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Rucia of the White Forest",
+            "passcode": "",
+            "qty": 2,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Diabellstar the Black Witch",
+            "passcode": "72270339",
+            "qty": 3,
+            "estPriceEur": 12
+          },
+          {
+            "canonicalName": "Tales of the White Forest",
+            "passcode": "",
+            "qty": 3,
+            "estPriceEur": 5.5
+          },
+          {
+            "canonicalName": "Scourge of the White Forest",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 0.5
+          },
+          {
+            "canonicalName": "Woes of the White Forest",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Deception of the Sinful Spoils",
+            "passcode": "",
+            "qty": 3,
+            "estPriceEur": 28
+          },
+          {
+            "canonicalName": "The Hallowed Azamina",
+            "passcode": "",
+            "qty": 2,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "WANTED: Seeker of Sinful Spoils",
+            "passcode": "80845034",
+            "qty": 1,
+            "estPriceEur": 8.5
+          },
+          {
+            "canonicalName": "Original Sinful Spoils - Snake-Eye",
+            "passcode": "09763474",
+            "qty": 1,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Sinful Spoils of Subversion - Snake-Eye",
+            "passcode": "55878038",
+            "qty": 1,
+            "estPriceEur": 0.9
+          },
+          {
+            "canonicalName": "Chicken Game",
+            "passcode": "67616300",
+            "qty": 2,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Called by the Grave",
+            "passcode": "24224830",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Crossout Designator",
+            "passcode": "65681983",
+            "qty": 1,
+            "estPriceEur": 6.5
+          },
+          {
+            "canonicalName": "Ash Blossom & Joyous Spring",
+            "passcode": "14558127",
+            "qty": 3,
+            "estPriceEur": 3.5
+          },
+          {
+            "canonicalName": "Infinite Impermanence",
+            "passcode": "10045474",
+            "qty": 3,
+            "estPriceEur": 4.2
+          },
+          {
+            "canonicalName": "Effect Veiler",
+            "passcode": "97268402",
+            "qty": 2,
+            "estPriceEur": 1.9
+          },
+          {
+            "canonicalName": "Nibiru, the Primal Being",
+            "passcode": "27204311",
+            "qty": 1,
+            "estPriceEur": 2.2
+          }
+        ],
+        "extra": [
+          {
+            "canonicalName": "Diabell, Queen of the White Forest",
+            "passcode": "",
+            "qty": 2,
+            "estPriceEur": 6.5
+          },
+          {
+            "canonicalName": "Rciela, Sinister Soul of the White Forest",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Silvera, Wolf Tamer of the White Forest",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Azamina Ilia Silvia",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 3.5
+          },
+          {
+            "canonicalName": "Azamina Mu Rcielago",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Azamina Sol Erysichthon",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Formula Synchron",
+            "passcode": "50091196",
+            "qty": 1,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Coral Dragon",
+            "passcode": "42566602",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Stardust Charge Warrior",
+            "passcode": "64880894",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Chaos Angel",
+            "passcode": "22850702",
+            "qty": 1,
+            "estPriceEur": 18
+          },
+          {
+            "canonicalName": "Crimson Dragon",
+            "passcode": "63436931",
+            "qty": 1,
+            "estPriceEur": 16
+          },
+          {
+            "canonicalName": "Cosmic Blazar Dragon",
+            "passcode": "21123811",
+            "qty": 1,
+            "estPriceEur": 4.5
+          },
+          {
+            "canonicalName": "S:P Little Knight",
+            "passcode": "29301450",
+            "qty": 1,
+            "estPriceEur": 28
+          },
+          {
+            "canonicalName": "I:P Masquerena",
+            "passcode": "65741786",
+            "qty": 1,
+            "estPriceEur": 2.5
+          }
+        ],
+        "side": [
+          {
+            "canonicalName": "Droll & Lock Bird",
+            "passcode": "94145021",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Ghost Ogre & Snow Rabbit",
+            "passcode": "59438930",
+            "qty": 3,
+            "estPriceEur": 1.4
+          },
+          {
+            "canonicalName": "Cosmic Cyclone",
+            "passcode": "08267140",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Evenly Matched",
+            "passcode": "15693423",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Dimensional Barrier",
+            "passcode": "83326048",
+            "qty": 3,
+            "estPriceEur": 0.9
+          }
+        ]
+      }
+    },
+    {
+      "deckId": "ygo_sacred_beasts",
+      "gameId": "yugioh",
+      "name": "Sacred Beasts Control",
+      "tier": "Rogue / Evergreen",
+      "metaSharePct": 1.4,
+      "format": "Advanced TCG",
+      "sections": {
+        "main": [
+          {
+            "canonicalName": "Raviel, Lord of Phantasms",
+            "passcode": "69890967",
+            "qty": 2,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Raviel, Lord of Phantasms - Shimmering Scraper",
+            "passcode": "28651380",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Hamon, Lord of Striking Thunder",
+            "passcode": "32491822",
+            "qty": 2,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Uria, Lord of Searing Flames",
+            "passcode": "06007213",
+            "qty": 1,
+            "estPriceEur": 2
+          },
+          {
+            "canonicalName": "Dark Beckoning Beast",
+            "passcode": "81034083",
+            "qty": 3,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Chaos Summoning Beast",
+            "passcode": "27439792",
+            "qty": 3,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Dark Summoning Beast",
+            "passcode": "88316955",
+            "qty": 2,
+            "estPriceEur": 0.5
+          },
+          {
+            "canonicalName": "Chaos Core",
+            "passcode": "88820235",
+            "qty": 1,
+            "estPriceEur": 0.4
+          },
+          {
+            "canonicalName": "Opening of the Spirit Gates",
+            "passcode": "80312545",
+            "qty": 3,
+            "estPriceEur": 1.1
+          },
+          {
+            "canonicalName": "Fallen Paradise",
+            "passcode": "27564031",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Dimension Fusion Destruction",
+            "passcode": "71456737",
+            "qty": 1,
+            "estPriceEur": 0.5
+          },
+          {
+            "canonicalName": "Cerulean Skyfire",
+            "passcode": "96866608",
+            "qty": 1,
+            "estPriceEur": 0.4
+          },
+          {
+            "canonicalName": "Hyper Blaze",
+            "passcode": "02735473",
+            "qty": 1,
+            "estPriceEur": 0.4
+          },
+          {
+            "canonicalName": "Awakening of the Sacred Beasts",
+            "passcode": "31893528",
+            "qty": 3,
+            "estPriceEur": 0.7
+          },
+          {
+            "canonicalName": "Terraforming",
+            "passcode": "73628505",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "One for One",
+            "passcode": "02295440",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Foolish Burial",
+            "passcode": "81439173",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Called by the Grave",
+            "passcode": "24224830",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Ash Blossom & Joyous Spring",
+            "passcode": "14558127",
+            "qty": 3,
+            "estPriceEur": 3.5
+          },
+          {
+            "canonicalName": "Infinite Impermanence",
+            "passcode": "10045474",
+            "qty": 3,
+            "estPriceEur": 4.2
+          },
+          {
+            "canonicalName": "Effect Veiler",
+            "passcode": "97268402",
+            "qty": 3,
+            "estPriceEur": 1.9
+          }
+        ],
+        "extra": [
+          {
+            "canonicalName": "Armityle the Chaos Phantasm",
+            "passcode": "43378048",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Armityle the Chaos Phantasm - Phantom of Fury",
+            "passcode": "10424147",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Phantasm Emperor Trilojig",
+            "passcode": "49447619",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Salamangreat Almiraj",
+            "passcode": "60303245",
+            "qty": 2,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Linkuriboh",
+            "passcode": "41999284",
+            "qty": 1,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Cross-Sheep",
+            "passcode": "50277355",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Knightmare Phoenix",
+            "passcode": "02857636",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Knightmare Unicorn",
+            "passcode": "38342335",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Muckraker From the Underworld",
+            "passcode": "",
+            "qty": 1,
+            "estPriceEur": 4
+          },
+          {
+            "canonicalName": "S:P Little Knight",
+            "passcode": "29301450",
+            "qty": 1,
+            "estPriceEur": 28
+          },
+          {
+            "canonicalName": "I:P Masquerena",
+            "passcode": "65741786",
+            "qty": 1,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Accesscode Talker",
+            "passcode": "86066372",
+            "qty": 1,
+            "estPriceEur": 12
+          },
+          {
+            "canonicalName": "Superdreadnought Rail Cannon Gustav Max",
+            "passcode": "56910167",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Superdreadnought Rail Cannon Juggernaut Liebe",
+            "passcode": "26096328",
+            "qty": 1,
+            "estPriceEur": 3.5
+          }
+        ],
+        "side": [
+          {
+            "canonicalName": "Nibiru, the Primal Being",
+            "passcode": "27204311",
+            "qty": 3,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Droll & Lock Bird",
+            "passcode": "94145021",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Cosmic Cyclone",
+            "passcode": "08267140",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Evenly Matched",
+            "passcode": "15693423",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Dimensional Barrier",
+            "passcode": "83326048",
+            "qty": 3,
+            "estPriceEur": 0.9
+          }
+        ]
+      }
+    },
+    {
+      "deckId": "ygo_cyber_dragon",
+      "gameId": "yugioh",
+      "name": "Cyber Dragon OTK",
+      "tier": "Rogue / Evergreen",
+      "metaSharePct": 1.6,
+      "format": "Advanced TCG",
+      "sections": {
+        "main": [
+          {
+            "canonicalName": "Cyber Dragon",
+            "passcode": "70095154",
+            "qty": 3,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Cyber Dragon Core",
+            "passcode": "23893227",
+            "qty": 3,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Cyber Dragon Herz",
+            "passcode": "56364287",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Cyber Dragon Nachster",
+            "passcode": "01142880",
+            "qty": 2,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Galaxy Soldier",
+            "passcode": "46659709",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Jizukiru, the Star Destroying Kaiju",
+            "passcode": "63941210",
+            "qty": 2,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Cyber Emergency",
+            "passcode": "60600126",
+            "qty": 3,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Cyber Repair Plant",
+            "passcode": "78033100",
+            "qty": 1,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Cyber Revsystem",
+            "passcode": "15033525",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Machine Duplication",
+            "passcode": "63995093",
+            "qty": 3,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Clockwork Night",
+            "passcode": "84797028",
+            "qty": 3,
+            "estPriceEur": 4.5
+          },
+          {
+            "canonicalName": "Overload Fusion",
+            "passcode": "03659803",
+            "qty": 2,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Power Bond",
+            "passcode": "37630732",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Cybernetic Overflow",
+            "passcode": "81223446",
+            "qty": 1,
+            "estPriceEur": 0.5
+          },
+          {
+            "canonicalName": "Harpie's Feather Duster",
+            "passcode": "18144506",
+            "qty": 1,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Lightning Storm",
+            "passcode": "14532163",
+            "qty": 2,
+            "estPriceEur": 3.5
+          },
+          {
+            "canonicalName": "Infinite Impermanence",
+            "passcode": "10045474",
+            "qty": 3,
+            "estPriceEur": 4.2
+          },
+          {
+            "canonicalName": "Ash Blossom & Joyous Spring",
+            "passcode": "14558127",
+            "qty": 3,
+            "estPriceEur": 3.5
+          }
+        ],
+        "extra": [
+          {
+            "canonicalName": "Cyber Dragon Nova",
+            "passcode": "58069384",
+            "qty": 2,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Cyber Dragon Infinity",
+            "passcode": "10443957",
+            "qty": 2,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Chimeratech Rampage Dragon",
+            "passcode": "84058253",
+            "qty": 2,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Chimeratech Fortress Dragon",
+            "passcode": "79229522",
+            "qty": 2,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Chimeratech Megafleet Dragon",
+            "passcode": "87116928",
+            "qty": 2,
+            "estPriceEur": 2
+          },
+          {
+            "canonicalName": "Cyber Twin Dragon",
+            "passcode": "74157028",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Cyber Dragon Sieger",
+            "passcode": "46724542",
+            "qty": 2,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Salamangreat Almiraj",
+            "passcode": "60303245",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "S:P Little Knight",
+            "passcode": "29301450",
+            "qty": 1,
+            "estPriceEur": 28
+          }
+        ],
+        "side": [
+          {
+            "canonicalName": "Nibiru, the Primal Being",
+            "passcode": "27204311",
+            "qty": 3,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Droll & Lock Bird",
+            "passcode": "94145021",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Cosmic Cyclone",
+            "passcode": "08267140",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Evenly Matched",
+            "passcode": "15693423",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Dimensional Barrier",
+            "passcode": "83326048",
+            "qty": 3,
+            "estPriceEur": 0.9
+          }
+        ]
+      }
+    },
+    {
+      "deckId": "ygo_traptrix",
+      "gameId": "yugioh",
+      "name": "Traptrix Control",
+      "tier": "Past-Meta / Rogue",
+      "metaSharePct": 1.9,
+      "format": "Advanced TCG",
+      "sections": {
+        "main": [
+          {
+            "canonicalName": "Traptrix Myrmeleo",
+            "passcode": "91812341",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Traptrix Mantis",
+            "passcode": "82738277",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Traptrix Pudica",
+            "passcode": "48596760",
+            "qty": 3,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Traptrix Arachnocampa",
+            "passcode": "07541745",
+            "qty": 3,
+            "estPriceEur": 0.9
+          },
+          {
+            "canonicalName": "Traptrix Dionaea",
+            "passcode": "45803070",
+            "qty": 2,
+            "estPriceEur": 0.5
+          },
+          {
+            "canonicalName": "Parallel eXceed",
+            "passcode": "71278040",
+            "qty": 3,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Traptrip Garden",
+            "passcode": "12801833",
+            "qty": 1,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Traptantalizing Tune",
+            "passcode": "75888208",
+            "qty": 2,
+            "estPriceEur": 0.7
+          },
+          {
+            "canonicalName": "Evenly Matched",
+            "passcode": "15693423",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Traptrix Holeutea",
+            "passcode": "69492187",
+            "qty": 3,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Floodgate Trap Hole",
+            "passcode": "69599136",
+            "qty": 2,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Gravedigger's Trap Hole",
+            "passcode": "10963799",
+            "qty": 2,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Bottomless Trap Hole",
+            "passcode": "29401950",
+            "qty": 1,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Terrifying Trap Hole Nightmare",
+            "passcode": "51555725",
+            "qty": 1,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Trap Hole Nightmare",
+            "passcode": "29616929",
+            "qty": 1,
+            "estPriceEur": 0.5
+          },
+          {
+            "canonicalName": "Infinite Impermanence",
+            "passcode": "10045474",
+            "qty": 3,
+            "estPriceEur": 4.2
+          },
+          {
+            "canonicalName": "Ash Blossom & Joyous Spring",
+            "passcode": "14558127",
+            "qty": 3,
+            "estPriceEur": 3.5
+          },
+          {
+            "canonicalName": "Called by the Grave",
+            "passcode": "24224830",
+            "qty": 1,
+            "estPriceEur": 1
+          }
+        ],
+        "extra": [
+          {
+            "canonicalName": "Traptrix Sera",
+            "passcode": "73639099",
+            "qty": 3,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Traptrix Rafflesia",
+            "passcode": "06511113",
+            "qty": 2,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Traptrix Pinguicula",
+            "passcode": "59242457",
+            "qty": 2,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Traptrix Allomerus",
+            "passcode": "05907032",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Traptrix Cularia",
+            "passcode": "18494511",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Traptrix Atypus",
+            "passcode": "48183890",
+            "qty": 2,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Time Thief Redoer",
+            "passcode": "55285840",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Abyss Dweller",
+            "passcode": "21044178",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Divine Arsenal AA-ZEUS - Sky Thunder",
+            "passcode": "90448279",
+            "qty": 1,
+            "estPriceEur": 11
+          },
+          {
+            "canonicalName": "S:P Little Knight",
+            "passcode": "29301450",
+            "qty": 1,
+            "estPriceEur": 28
+          }
+        ],
+        "side": [
+          {
+            "canonicalName": "Nibiru, the Primal Being",
+            "passcode": "27204311",
+            "qty": 3,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Droll & Lock Bird",
+            "passcode": "94145021",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Cosmic Cyclone",
+            "passcode": "08267140",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Dimensional Barrier",
+            "passcode": "83326048",
+            "qty": 3,
+            "estPriceEur": 0.9
+          },
+          {
+            "canonicalName": "Solemn Judgment",
+            "passcode": "41420027",
+            "qty": 3,
+            "estPriceEur": 2.2
+          }
+        ]
+      }
+    },
+    {
+      "deckId": "ygo_eldlich_control",
+      "gameId": "yugioh",
+      "name": "Eldlich Zombie Control",
+      "tier": "Past-Meta / Evergreen",
+      "metaSharePct": 1.5,
+      "format": "Advanced TCG",
+      "sections": {
+        "main": [
+          {
+            "canonicalName": "Eldlich the Golden Lord",
+            "passcode": "95440946",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Lord of the Heavenly Prison",
+            "passcode": "01529162",
+            "qty": 2,
+            "estPriceEur": 2.8
+          },
+          {
+            "canonicalName": "Lava Golem",
+            "passcode": "00102380",
+            "qty": 2,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Cursed Eldland",
+            "passcode": "39139935",
+            "qty": 3,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Eldlixir of Black Awakening",
+            "passcode": "29357686",
+            "qty": 2,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Pot of Extravagance",
+            "passcode": "49238328",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Pot of Prosperity",
+            "passcode": "84211599",
+            "qty": 1,
+            "estPriceEur": 8
+          },
+          {
+            "canonicalName": "Eldlixir of Scarlet Sanguine",
+            "passcode": "83991690",
+            "qty": 3,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Conquistador of the Golden Land",
+            "passcode": "27381364",
+            "qty": 3,
+            "estPriceEur": 0.9
+          },
+          {
+            "canonicalName": "Huaquero of the Golden Land",
+            "passcode": "00197042",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Golden Land Forever!",
+            "passcode": "70222318",
+            "qty": 2,
+            "estPriceEur": 0.7
+          },
+          {
+            "canonicalName": "Skill Drain",
+            "passcode": "82732705",
+            "qty": 1,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "There Can Be Only One",
+            "passcode": "24207889",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Gozen Match",
+            "passcode": "53334471",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Rivalry of Warlords",
+            "passcode": "90846359",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Solemn Judgment",
+            "passcode": "41420027",
+            "qty": 3,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Solemn Strike",
+            "passcode": "40605147",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Dogmatika Punishment",
+            "passcode": "82956214",
+            "qty": 3,
+            "estPriceEur": 1
+          }
+        ],
+        "extra": [
+          {
+            "canonicalName": "Elder Entity N'tss",
+            "passcode": "80532587",
+            "qty": 3,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Garura, Wings of Resonant Life",
+            "passcode": "",
+            "qty": 2,
+            "estPriceEur": 11
+          },
+          {
+            "canonicalName": "Eldlich the Mad Golden Lord",
+            "passcode": "10920352",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Superdreadnought Rail Cannon Gustav Max",
+            "passcode": "56910167",
+            "qty": 2,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Superdreadnought Rail Cannon Juggernaut Liebe",
+            "passcode": "26096328",
+            "qty": 2,
+            "estPriceEur": 3.5
+          },
+          {
+            "canonicalName": "Constellar Pleiades",
+            "passcode": "73964868",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Vampire Sucker",
+            "passcode": "37798171",
+            "qty": 1,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Link Spider",
+            "passcode": "98978921",
+            "qty": 1,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Imduk the World Chalice Dragon",
+            "passcode": "03122617",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "S:P Little Knight",
+            "passcode": "29301450",
+            "qty": 1,
+            "estPriceEur": 28
+          }
+        ],
+        "side": [
+          {
+            "canonicalName": "Nibiru, the Primal Being",
+            "passcode": "27204311",
+            "qty": 3,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Cosmic Cyclone",
+            "passcode": "08267140",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Evenly Matched",
+            "passcode": "15693423",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Dimensional Barrier",
+            "passcode": "83326048",
+            "qty": 3,
+            "estPriceEur": 0.9
+          },
+          {
+            "canonicalName": "Anti-Spell Fragrance",
+            "passcode": "58921041",
+            "qty": 3,
+            "estPriceEur": 1.2
+          }
+        ]
+      }
+    },
+    {
+      "deckId": "ygo_floowandereeze",
+      "gameId": "yugioh",
+      "name": "Floowandereeze Control",
+      "tier": "Past-Meta / Rogue",
+      "metaSharePct": 2.1,
+      "format": "Advanced TCG",
+      "sections": {
+        "main": [
+          {
+            "canonicalName": "Floowandereeze & Robina",
+            "passcode": "80611581",
+            "qty": 3,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Floowandereeze & Eglen",
+            "passcode": "87052196",
+            "qty": 3,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Floowandereeze & Stri",
+            "passcode": "83755611",
+            "qty": 2,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Floowandereeze & Toccan",
+            "passcode": "02124771",
+            "qty": 1,
+            "estPriceEur": 0.5
+          },
+          {
+            "canonicalName": "Floowandereeze & Empen",
+            "passcode": "40159926",
+            "qty": 2,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Mist Valley Apex Avian",
+            "passcode": "20590515",
+            "qty": 1,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Raiza the Mega Monarch",
+            "passcode": "69230391",
+            "qty": 1,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Dimension Shifter",
+            "passcode": "91800273",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Floowandereeze and the Magnificent Map",
+            "passcode": "69650794",
+            "qty": 3,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Floowandereeze and the Advent of Adventure",
+            "passcode": "50546208",
+            "qty": 3,
+            "estPriceEur": 3.5
+          },
+          {
+            "canonicalName": "Floowandereeze and the Unexplored Winds",
+            "passcode": "54326448",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Pot of Duality",
+            "passcode": "98645731",
+            "qty": 3,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Pot of Extravagance",
+            "passcode": "49238328",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Book of Moon",
+            "passcode": "14087893",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Book of Eclipse",
+            "passcode": "35480699",
+            "qty": 2,
+            "estPriceEur": 1.2
+          },
+          {
+            "canonicalName": "Terraforming",
+            "passcode": "73628505",
+            "qty": 1,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Harpie's Feather Storm",
+            "passcode": "52068432",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Floowandereeze and the Dreaming Town",
+            "passcode": "54813225",
+            "qty": 2,
+            "estPriceEur": 0.8
+          }
+        ],
+        "extra": [
+          {
+            "canonicalName": "Lyrilusc - Assembled Nightingale",
+            "passcode": "48608796",
+            "qty": 2,
+            "estPriceEur": 1
+          },
+          {
+            "canonicalName": "Downerd Magician",
+            "passcode": "84013237",
+            "qty": 2,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Divine Arsenal AA-ZEUS - Sky Thunder",
+            "passcode": "90448279",
+            "qty": 2,
+            "estPriceEur": 11
+          },
+          {
+            "canonicalName": "Kikinagashi Fucho",
+            "passcode": "17415895",
+            "qty": 1,
+            "estPriceEur": 0.6
+          },
+          {
+            "canonicalName": "Number 13: Embodiment of Crime",
+            "passcode": "69058960",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Elder Entity N'tss",
+            "passcode": "80532587",
+            "qty": 2,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Garura, Wings of Resonant Life",
+            "passcode": "",
+            "qty": 2,
+            "estPriceEur": 11
+          },
+          {
+            "canonicalName": "Knightmare Phoenix",
+            "passcode": "02857636",
+            "qty": 1,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "S:P Little Knight",
+            "passcode": "29301450",
+            "qty": 2,
+            "estPriceEur": 28
+          }
+        ],
+        "side": [
+          {
+            "canonicalName": "Droll & Lock Bird",
+            "passcode": "94145021",
+            "qty": 3,
+            "estPriceEur": 1.8
+          },
+          {
+            "canonicalName": "Cosmic Cyclone",
+            "passcode": "08267140",
+            "qty": 3,
+            "estPriceEur": 0.8
+          },
+          {
+            "canonicalName": "Evenly Matched",
+            "passcode": "15693423",
+            "qty": 3,
+            "estPriceEur": 2.5
+          },
+          {
+            "canonicalName": "Dark Ruler No More",
+            "passcode": "54693926",
+            "qty": 3,
+            "estPriceEur": 1.5
+          },
+          {
+            "canonicalName": "Harpie's Feather Duster",
+            "passcode": "18144506",
+            "qty": 1,
+            "estPriceEur": 2.2
+          },
+          {
+            "canonicalName": "Raigeki",
+            "passcode": "12580477",
+            "qty": 2,
+            "estPriceEur": 1.2
           }
         ]
       }

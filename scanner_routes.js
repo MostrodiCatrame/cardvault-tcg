@@ -33,9 +33,61 @@ const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { FourLevelCatalogStore } = require('./tcg_architecture/four_level_store');
 const {
   computeStatisticalSynergies,
-  runDeckGapAnalysis
+  computeSynergiesWithFallback,
+  runDeckGapAnalysis,
+  runDynamicDeckGapAnalysis
 } = require('./tcg_architecture/meta_synergy_engine');
 const metaDeckRepository = require('./tcg_architecture/meta_deck_repository');
+
+/**
+ * Hook leggero sincrono (zero latenza di rete): ricava l'archetipo della carta dalla cache 24h
+ * o dai metadati locali e conta le carte possedute nello stesso archetipo.
+ * Se il metadato non è ancora in cache, avvia un warm-up asincrono in background senza bloccare il salvataggio.
+ */
+function buildLightweightArchetypeHint(store, concept, gameId = 'yugioh') {
+  if (!concept) return { archetype: null, ownedCardsCount: 0 };
+  const gId = normalizeCanonicalGameId(gameId || concept.gameId || 'yugioh');
+  const cachedMeta = gId === 'yugioh' ? metaDeckRepository.getCachedCardMetadata(concept) : undefined;
+  let archetype = (concept.archetype && String(concept.archetype).trim()) || cachedMeta?.archetype || null;
+
+  // Warm-up non bloccante se la carta non è ancora stata interrogata su YGOPRODeck
+  if (gId === 'yugioh' && cachedMeta === undefined) {
+    metaDeckRepository
+      .resolveCardsMetadataBatch([
+        {
+          conceptId: concept.conceptId,
+          passcode: concept.passcode,
+          canonicalName: concept.canonicalName,
+          localizedNames: concept.localizedNames
+        }
+      ])
+      .catch(() => {});
+  }
+
+  if (!archetype) {
+    return { archetype: null, ownedCardsCount: 0 };
+  }
+
+  const targetNorm = metaDeckRepository.normalizeCardName(archetype);
+  const conceptMaps = store.getConceptMapsForGapAnalysis(gId);
+  const conceptsById = store.data?.concepts || {};
+  let ownedCardsCount = 0;
+
+  if (conceptMaps && conceptMaps.ownedByConceptId instanceof Map) {
+    for (const [cid, qty] of conceptMaps.ownedByConceptId.entries()) {
+      if (!qty || qty <= 0) continue;
+      const c = conceptsById[cid];
+      if (!c) continue;
+      const cMeta = gId === 'yugioh' ? metaDeckRepository.getCachedCardMetadata(c) : null;
+      const cArch = c.archetype || cMeta?.archetype || '';
+      if (cArch && metaDeckRepository.normalizeCardName(cArch) === targetNorm) {
+        ownedCardsCount += Number(qty) || 0;
+      }
+    }
+  }
+
+  return { archetype, ownedCardsCount };
+}
 
 let sharedCatalogStore = null;
 let runtimeGeminiApiKey = '';
@@ -708,10 +760,14 @@ async function handleScannerRequest(req, res, ctx) {
         deltaQty
       );
 
+      metaDeckRepository.invalidateRankingCache(gameId);
+      const archetypeHint = buildLightweightArchetypeHint(store, up.concept, gameId);
+
       sendJson(res, 200, {
         success: true,
         variantId: up.variant.variantId,
-        ...commitRes
+        ...commitRes,
+        archetypeHint
       });
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
@@ -882,17 +938,28 @@ async function handleScannerRequest(req, res, ctx) {
     return true;
   }
 
-  // 6. Motore Statistico Sinergie PMI / Lift (Sez. 4)
+  // 6. Motore Statistico Sinergie PMI / Lift + Fallback Deterministico (Sez. 4)
   if (urlPath === '/api/arch/synergies' && req.method === 'GET') {
     const gameId = parsedUrl.searchParams.get('gameId') || 'yugioh';
-    const cardName = parsedUrl.searchParams.get('cardName') || '';
+    const cardName = (parsedUrl.searchParams.get('cardName') || '').trim();
+    const archetype = (parsedUrl.searchParams.get('archetype') || '').trim();
+    const cardType = (parsedUrl.searchParams.get('cardType') || '').trim();
+    const race = (parsedUrl.searchParams.get('race') || '').trim();
+    const attribute = (parsedUrl.searchParams.get('attribute') || '').trim();
     const format = parsedUrl.searchParams.get('format') || '';
-    if (!cardName) {
-      sendJson(res, 400, { success: false, error: 'Specifica cardName' });
+    const queryTarget = cardName || archetype || cardType || race;
+    if (!queryTarget) {
+      sendJson(res, 400, { success: false, error: 'Specifica cardName, archetype, cardType o race' });
       return true;
     }
     const dataset = metaDeckRepository.getDecks(gameId, { format });
-    const report = computeStatisticalSynergies(cardName, gameId, dataset.decks);
+    const report = await computeSynergiesWithFallback(queryTarget, gameId, dataset.decks, {
+      store,
+      archetype,
+      cardType,
+      race,
+      attribute
+    });
     sendJson(res, 200, {
       success: true,
       ...report,
@@ -902,28 +969,55 @@ async function handleScannerRequest(req, res, ctx) {
     return true;
   }
 
-  // 7. Killer Feature: Deck Gap Analysis (Collezione -> Mazzo Meta)
+  // 7. Killer Feature: Motore Dinamico Ranking & Sintesi On-Demand (Collezione -> Mazzi Curati + Dinamici)
   if (urlPath === '/api/arch/gap-analysis' && req.method === 'GET') {
     const gameId = parsedUrl.searchParams.get('gameId') || 'yugioh';
-    const minPct = Number(parsedUrl.searchParams.get('minPct') || 0);
+    const rawMinPct = parsedUrl.searchParams.get('minPct');
+    const minPct = rawMinPct !== null && rawMinPct !== '' && Number.isFinite(Number(rawMinPct))
+      ? Number(rawMinPct)
+      : 0;
     const format = parsedUrl.searchParams.get('format') || '';
+    const tier = parsedUrl.searchParams.get('tier') || 'all';
+    const includeRogue = parsedUrl.searchParams.get('includeRogue') !== '0';
     const includeSide = parsedUrl.searchParams.get('includeSide') === '1';
+    const query = (parsedUrl.searchParams.get('q') || '').trim();
 
-    const dataset = metaDeckRepository.getDecks(gameId, { format });
+    const cacheKey = `${gameId}|${minPct}|${format}|${tier}|${includeRogue ? 1 : 0}|${includeSide ? 1 : 0}|${query.toLowerCase()}`;
+    const cachedRanking = metaDeckRepository.getCachedRanking(cacheKey);
+    if (cachedRanking) {
+      sendJson(res, 200, cachedRanking);
+      return true;
+    }
+
+    const dataset = metaDeckRepository.getDecks(gameId, { format, tier, includeRogue });
     const conceptMaps = store.getConceptMapsForGapAnalysis(gameId);
-    const decks = runDeckGapAnalysis(
+    const analysis = await runDynamicDeckGapAnalysis(
       conceptMaps,
       conceptMaps.lowestPriceByConceptId,
       dataset.decks,
-      { gameId, minOwnershipPct: minPct, includeSide }
+      {
+        gameId,
+        minOwnershipPct: minPct,
+        includeSide,
+        format,
+        query,
+        store
+      }
     );
-    sendJson(res, 200, {
+
+    const payload = {
       success: true,
       gameId,
-      decksAnalyzed: dataset.decksAnalyzed,
+      decksAnalyzed: Math.max(dataset.decksAnalyzed, analysis.decks.length),
       updatedAt: dataset.updatedAt,
-      decks
-    });
+      ...(query ? { query, resolvedArchetype: analysis.resolvedArchetype } : {}),
+      discoveredArchetypes: analysis.discoveredArchetypes,
+      stapleCoverage: analysis.stapleCoverage,
+      decks: analysis.decks
+    };
+
+    metaDeckRepository.setCachedRanking(cacheKey, gameId, payload);
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -1190,9 +1284,13 @@ async function handleScannerRequest(req, res, ctx) {
         Number(deltaQty) || 1
       );
 
+      metaDeckRepository.invalidateRankingCache(variantObj.gameId);
+      const archetypeHint = buildLightweightArchetypeHint(store, concept, variantObj.gameId);
+
       sendJson(res, 200, {
         success: true,
-        ...commitRes
+        ...commitRes,
+        archetypeHint
       });
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
@@ -1290,6 +1388,8 @@ async function handleScannerRequest(req, res, ctx) {
         savedCount += Number(deltaQty) || 1;
         results.push({ variantId: finalVariantId, ...commitRes });
       }
+
+      metaDeckRepository.invalidateRankingCache();
 
       sendJson(res, 200, {
         success: true,
