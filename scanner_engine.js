@@ -18,8 +18,10 @@ const { inferFinishFromRarity } = require('./tcg_architecture/four_level_store')
 
 const GEMINI_MODEL = String(process.env.GEMINI_MODEL || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash';
 const GEMINI_MODEL_CHAIN = Array.from(
-  new Set([GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash'])
+  new Set([GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'])
 ).map((model) => ({ model }));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const externalHttpCache = new Map();
 const HTTP_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -557,6 +559,10 @@ async function extractCardIdentityAndRoi({ imageBase64, activeGameId = 'yugioh',
     } catch (err) {
       lastModelErr = err;
       if (err?.errorCode === 'GEMINI_HTTP_404') {
+        continue;
+      }
+      if (err?.errorCode === 'GEMINI_RATE_LIMIT') {
+        await sleep(250);
         continue;
       }
       throw err;
