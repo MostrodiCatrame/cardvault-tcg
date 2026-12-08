@@ -633,6 +633,7 @@ function convertCardsToCsv(cards) {
 let portfolioCache = {
   cards: [],
   wants: [],
+  version: 0,
   lastUpdated: new Date().toLocaleString("it-IT"),
   lastUpdatedIso: new Date().toISOString()
 };
@@ -664,6 +665,7 @@ async function hydratePortfolioFromDb() {
       portfolioCache = {
         cards: fromDb.cards || [],
         wants: fromDb.wants || [],
+        version: Number(fromDb.version) || Date.now(),
         lastUpdated: fromDb.lastUpdated || new Date().toLocaleString("it-IT"),
         lastUpdatedIso: fromDb.lastUpdatedIso || isoNow
       };
@@ -695,12 +697,79 @@ async function hydratePortfolioFromDb() {
   return portfolioCache;
 }
 
+function getCardUniqueKey(card) {
+  if (!card || typeof card !== 'object') return '';
+  const code = String(card.code || '').trim().toUpperCase();
+  const name = String(card.name || card.englishName || '').trim().toLowerCase();
+  const expansion = String(card.expansion || card.setCode || '').trim().toLowerCase();
+  const language = String(card.language || 'Italiano (ITA)').trim().toLowerCase();
+  const finishOrRarity = String(card.finish || card.rarity || '').trim().toLowerCase();
+  if (code || name) {
+    return `${code || name}|${expansion}|${language}|${finishOrRarity}`;
+  }
+  if (card.id !== undefined && card.id !== null) return `id:${card.id}`;
+  return '';
+}
+
+function mergeCardsNonDestructive(existingCards, incomingCards, isoNow) {
+  const mergedMap = new Map();
+  const order = [];
+
+  const upsertIntoMap = (card, isIncoming) => {
+    const key = getCardUniqueKey(card);
+    if (!key) return;
+    if (!mergedMap.has(key)) {
+      mergedMap.set(key, { ...card, updatedAt: card.updatedAt || isoNow });
+      order.push(key);
+      return;
+    }
+    if (!isIncoming) return;
+    const prev = mergedMap.get(key);
+    const prevTs = prev.updatedAt ? Date.parse(prev.updatedAt) : 0;
+    const nextTs = card.updatedAt ? Date.parse(card.updatedAt) : Date.parse(isoNow);
+    if (!Number.isFinite(prevTs) || !Number.isFinite(nextTs) || nextTs >= prevTs) {
+      mergedMap.set(key, {
+        ...prev,
+        ...card,
+        id: prev.id ?? card.id,
+        num: prev.num ?? card.num,
+        updatedAt: card.updatedAt || isoNow
+      });
+    }
+  };
+
+  (existingCards || []).forEach(c => upsertIntoMap(c, false));
+  (incomingCards || []).forEach(c => upsertIntoMap(c, true));
+
+  return order.map(k => mergedMap.get(k));
+}
+
 // Centralized atomic persistence to in-memory cache + Turso cloud DB
-async function saveAllStores(cards, wants, lastUpdated) {
+async function saveAllStores(cards, wants, lastUpdated, options = {}) {
   const ts = lastUpdated || new Date().toLocaleString("it-IT");
   const isoNow = new Date().toISOString();
 
   const existingPortfolio = portfolioCache;
+  const existingVersion = Number(existingPortfolio?.version) || 0;
+  const existingIsoMs = existingPortfolio?.lastUpdatedIso ? Date.parse(existingPortfolio.lastUpdatedIso) : 0;
+  const clientIsoMs = options.clientLastUpdatedIso ? Date.parse(options.clientLastUpdatedIso) : 0;
+  const clientVersion = options.clientVersion !== undefined && options.clientVersion !== null
+    ? Number(options.clientVersion)
+    : null;
+
+  const isStaleVersion = clientVersion !== null && Number.isFinite(clientVersion) && existingVersion > 0 && clientVersion < existingVersion;
+  const isStaleTimestamp = Number.isFinite(clientIsoMs) && clientIsoMs > 0 && Number.isFinite(existingIsoMs) && existingIsoMs > 0 && clientIsoMs < existingIsoMs;
+  const wouldShrinkWithoutForce = Array.isArray(existingPortfolio?.cards) && Array.isArray(cards) && cards.length < existingPortfolio.cards.length && !options.allowShrink && !options.forceReplace;
+
+  if ((isStaleVersion || isStaleTimestamp) && !options.forceReplace && options.mode === 'strict') {
+    console.warn(`[Turso Sync] Payload obsoleto rifiutato (clientVersion=${clientVersion}, serverVersion=${existingVersion}).`);
+    return {
+      ...existingPortfolio,
+      tursoSynced: true,
+      rejectedStale: true
+    };
+  }
+
   const existingCardMap = new Map();
   if (existingPortfolio && Array.isArray(existingPortfolio.cards)) {
     existingPortfolio.cards.forEach(c => {
@@ -710,7 +779,7 @@ async function saveAllStores(cards, wants, lastUpdated) {
   }
 
   // Ensure each card has an updatedAt timestamp
-  const processedCards = (cards || []).map(card => {
+  const processedIncomingCards = (cards || []).map(card => {
     let cardUpdatedAt = card.updatedAt;
     if (!cardUpdatedAt) {
       const existing = (card.id !== undefined && existingCardMap.get(`id:${card.id}`)) ||
@@ -722,6 +791,11 @@ async function saveAllStores(cards, wants, lastUpdated) {
       updatedAt: cardUpdatedAt
     };
   });
+
+  const shouldMerge = !options.forceReplace && (options.mode === 'merge' || isStaleVersion || isStaleTimestamp || wouldShrinkWithoutForce);
+  const finalCards = shouldMerge
+    ? mergeCardsNonDestructive(existingPortfolio?.cards || [], processedIncomingCards, isoNow)
+    : processedIncomingCards;
 
   // If wants not passed, preserve existing
   const finalWants = wants !== undefined && wants !== null
@@ -749,18 +823,39 @@ async function saveAllStores(cards, wants, lastUpdated) {
     };
   });
 
+  const nextVersion = Math.max(existingVersion + 1, Date.now());
   const portfolioData = {
-    cards: processedCards,
+    cards: finalCards,
     wants: processedWants,
+    version: nextVersion,
     lastUpdated: ts,
     lastUpdatedIso: isoNow
   };
 
-  portfolioCache = portfolioData;
+  let lastTursoErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      await dbClient.savePortfolio(portfolioData, { replace: true });
+      portfolioCache = portfolioData;
+      console.log(`[Turso Sync] Salvataggio completato (tentativo ${attempt}): ${portfolioData.cards.length} carte e ${portfolioData.wants.length} wants persistiti su Turso (v${nextVersion}).`);
+      return {
+        ...portfolioData,
+        tursoSynced: true
+      };
+    } catch (err) {
+      lastTursoErr = err;
+      console.error(`[Turso Sync] Errore scrittura su Turso (tentativo ${attempt}/2):`, err.message);
+      if (attempt < 2) {
+        await new Promise(r => setTimeout(r, 400));
+      }
+    }
+  }
 
-  await dbClient.savePortfolio(portfolioData, { replace: true });
-  console.log(`[Turso Sync] Salvataggio completato: ${portfolioData.cards.length} carte e ${portfolioData.wants.length} wants persistiti su Turso.`);
-  return portfolioData;
+  return {
+    ...portfolioData,
+    tursoSynced: false,
+    tursoError: lastTursoErr ? lastTursoErr.message : 'Errore sconosciuto scrittura Turso'
+  };
 }
 
 
@@ -838,6 +933,7 @@ function getStoredPortfolio() {
   return {
     cards: Array.isArray(portfolioCache.cards) ? portfolioCache.cards.slice() : [],
     wants: Array.isArray(portfolioCache.wants) ? portfolioCache.wants.slice() : [],
+    version: Number(portfolioCache.version) || 0,
     lastUpdated: portfolioCache.lastUpdated || new Date().toLocaleString("it-IT"),
     lastUpdatedIso: portfolioCache.lastUpdatedIso || new Date().toISOString()
   };
@@ -1630,7 +1726,9 @@ const server = http.createServer(async (req, res) => {
             currentData.cards[cardIdx].baseCtMin = result.minPrice;
             currentData.cards[cardIdx].baseCtTrend = result.trendPrice;
             currentData.cards[cardIdx].updatedAt = new Date().toISOString();
-            await saveAllStores(currentData.cards, currentData.wants, new Date().toLocaleString("it-IT"));
+            const saved = await saveAllStores(currentData.cards, currentData.wants, new Date().toLocaleString("it-IT"), { forceReplace: true });
+            result.tursoSynced = saved.tursoSynced;
+            if (!saved.tursoSynced) result.tursoError = saved.tursoError;
           }
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1717,7 +1815,9 @@ const server = http.createServer(async (req, res) => {
         const cardIdx = (currentData.cards || []).findIndex(c => c.id === card.id || c.code === card.code || c.num === card.num);
         if (cardIdx !== -1) {
           currentData.cards[cardIdx] = result.card;
-          await saveAllStores(currentData.cards, currentData.wants, new Date().toLocaleString("it-IT"));
+          const saved = await saveAllStores(currentData.cards, currentData.wants, new Date().toLocaleString("it-IT"), { forceReplace: true });
+          result.tursoSynced = saved.tursoSynced;
+          if (!saved.tursoSynced) result.tursoError = saved.tursoError;
         }
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1766,17 +1866,27 @@ const server = http.createServer(async (req, res) => {
         // Save updated cards to Turso cloud database immediately
         const wants = payload.wants || [];
         const lastUpdated = new Date().toLocaleString("it-IT");
-        await saveAllStores(updatedCards, wants, lastUpdated);
+        const saved = await saveAllStores(updatedCards, wants, lastUpdated, {
+          mode: 'merge',
+          clientLastUpdatedIso: payload.lastUpdatedIso,
+          clientVersion: payload.version
+        });
 
         console.log(`[Multi-Marketplace Sync] Completato! ${updatedCards.length} carte arricchite con immagini e mercati.`);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           success: true,
-          cards: updatedCards,
+          tursoSynced: saved.tursoSynced,
+          ...(saved.tursoError ? { tursoError: saved.tursoError } : {}),
+          version: saved.version,
+          lastUpdatedIso: saved.lastUpdatedIso,
+          cards: saved.cards || updatedCards,
           logs: logs,
           usage: getJustTcgUsageStats(),
-          message: `${updatedCards.length} carte sincronizzate con successo con YGOPRODeck, Immagini HD e Mercati Globali!`
+          message: saved.tursoSynced
+            ? `${updatedCards.length} carte sincronizzate con successo con YGOPRODeck, Immagini HD e Mercati Globali!`
+            : `Sincronizzazione completata ma salvataggio Turso fallito: ${saved.tursoError}`
         }));
       } catch (err) {
         console.error('[Multi-Marketplace Sync] Errore:', err);
@@ -1853,16 +1963,26 @@ const server = http.createServer(async (req, res) => {
         // Save updated cards to Turso cloud database immediately
         const wants = payload.wants || [];
         const lastUpdated = new Date().toLocaleString("it-IT");
-        await saveAllStores(updatedCards, wants, lastUpdated);
+        const saved = await saveAllStores(updatedCards, wants, lastUpdated, {
+          mode: 'merge',
+          clientLastUpdatedIso: payload.lastUpdatedIso,
+          clientVersion: payload.version
+        });
 
         console.log(`[CardTrader Live Sync] Completato con successo! File CSV e database aggiornati.`);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           success: true,
-          cards: updatedCards,
+          tursoSynced: saved.tursoSynced,
+          ...(saved.tursoError ? { tursoError: saved.tursoError } : {}),
+          version: saved.version,
+          lastUpdatedIso: saved.lastUpdatedIso,
+          cards: saved.cards || updatedCards,
           logs: logs,
-          message: `${updatedCards.length} carte sincronizzate con CardTrader API e salvate su disco!`
+          message: saved.tursoSynced
+            ? `${updatedCards.length} carte sincronizzate con CardTrader API e salvate su Turso!`
+            : `Prezzi aggiornati ma salvataggio Turso fallito: ${saved.tursoError}`
         }));
       } catch (err) {
         console.error('[CardTrader Live Sync] Errore:', err);
@@ -1882,7 +2002,9 @@ const server = http.createServer(async (req, res) => {
         success: true,
         cards: data.cards || [],
         wants: data.wants || [],
-        lastUpdated: data.lastUpdated || new Date().toLocaleString("it-IT")
+        version: data.version || 0,
+        lastUpdated: data.lastUpdated || new Date().toLocaleString("it-IT"),
+        lastUpdatedIso: data.lastUpdatedIso || new Date().toISOString()
       }));
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -1902,20 +2024,33 @@ const server = http.createServer(async (req, res) => {
         const wants = payload.wants || [];
         const lastUpdated = payload.lastUpdated || new Date().toLocaleString("it-IT");
 
-        await saveAllStores(cards, wants, lastUpdated);
+        const saved = await saveAllStores(cards, wants, lastUpdated, {
+          mode: payload.mode === 'replace' ? 'replace' : 'merge',
+          forceReplace: payload.forceReplace === true,
+          allowShrink: payload.allowShrink === true,
+          clientLastUpdatedIso: payload.lastUpdatedIso,
+          clientVersion: payload.version
+        });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           success: true,
-          count: cards.length,
-          wantsCount: wants.length,
-          lastUpdated: lastUpdated,
-          message: 'Portfolio e Wants sincronizzati con successo su Turso!'
+          tursoSynced: saved.tursoSynced,
+          ...(saved.tursoError ? { tursoError: saved.tursoError } : {}),
+          rejectedStale: Boolean(saved.rejectedStale),
+          count: (saved.cards || cards).length,
+          wantsCount: (saved.wants || wants).length,
+          version: saved.version,
+          lastUpdated: saved.lastUpdated || lastUpdated,
+          lastUpdatedIso: saved.lastUpdatedIso,
+          message: saved.tursoSynced
+            ? 'Portfolio e Wants sincronizzati con successo su Turso!'
+            : `Attenzione: salvataggio su Turso fallito (${saved.tursoError})`
         }));
       } catch (err) {
         console.error('[CardVault Sync] Errore salvataggio:', err);
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: err.message }));
+        res.end(JSON.stringify({ success: false, tursoSynced: false, error: err.message }));
       }
     });
     return;

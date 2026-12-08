@@ -568,73 +568,127 @@ function sendJson(res, statusCode, payload) {
   res.end(serialized);
 }
 
+function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
+  const targetCode = String(enrichedVariant.printedCode || enrichedVariant.code || '').toUpperCase().trim();
+  const targetExpansion = String(enrichedVariant.expansion || '').toLowerCase().trim();
+  const targetLang = String(language || 'Italiano (ITA)').trim();
+  const targetFinish = String(enrichedVariant.finish || '').toLowerCase().trim();
+  const targetRarity = String(enrichedVariant.rarity || '').toLowerCase().trim();
+
+  const matchIdx = cards.findIndex((c) => {
+    const codeMatch = String(c.code || '').toUpperCase().trim() === targetCode;
+    const langMatch = String(c.language || '').trim() === targetLang;
+    if (!codeMatch || !langMatch) return false;
+    const expMatch = !targetExpansion || !c.expansion || String(c.expansion).toLowerCase().trim() === targetExpansion;
+    if (!expMatch) return false;
+    if (targetFinish && c.finish) {
+      return String(c.finish).toLowerCase().trim() === targetFinish;
+    }
+    return String(c.rarity || '').toLowerCase().trim() === targetRarity;
+  });
+
+  if (deltaQty > 0) {
+    if (matchIdx >= 0) {
+      cards[matchIdx] = {
+        ...cards[matchIdx],
+        quantity: (Number(cards[matchIdx].quantity) || 1) + deltaQty,
+        finish: cards[matchIdx].finish || enrichedVariant.finish || 'Standard',
+        updatedAt: new Date().toISOString()
+      };
+    } else {
+      const maxId = cards.reduce((m, c) => Math.max(m, Number(c.id) || 0, Number(c.num) || 0), 0) + 1;
+      cards.push({
+        id: maxId,
+        num: maxId,
+        game: enrichedVariant.gameId || 'yugioh',
+        name: enrichedVariant.name || enrichedVariant.englishName,
+        englishName: enrichedVariant.englishName || enrichedVariant.name,
+        expansion: enrichedVariant.expansion || '',
+        code: targetCode,
+        rarity: enrichedVariant.rarity || 'Rare',
+        finish: enrichedVariant.finish || 'Standard',
+        edition: enrichedVariant.edition || '1st Edition',
+        language: targetLang,
+        condition: 'Near Mint',
+        quantity: deltaQty,
+        cmMin: enrichedVariant.priceCache?.cmMin || 0,
+        cmTrend: enrichedVariant.priceCache?.cmTrend || 0,
+        ctMin: enrichedVariant.priceCache?.ctMin || 0,
+        ctTrend: enrichedVariant.priceCache?.ctTrend || 0,
+        ebMin: enrichedVariant.priceCache?.cmMin || 0,
+        ebTrend: enrichedVariant.priceCache?.ebTrend || enrichedVariant.priceCache?.cmTrend || 0,
+        blueprintId: enrichedVariant.externalIds?.cardtraderBlueprintId || null,
+        imageUrl: enrichedVariant.imageUrl || '',
+        imageUrlLarge: enrichedVariant.imageUrlLarge || '',
+        notes: `Catalogato via Scanner v2 (${enrichedVariant.finish || 'Standard'})`,
+        updatedAt: new Date().toISOString()
+      });
+    }
+    return true;
+  }
+
+  if (deltaQty < 0 && matchIdx >= 0) {
+    const nextQ = (Number(cards[matchIdx].quantity) || 1) + deltaQty;
+    if (nextQ <= 0) {
+      cards.splice(matchIdx, 1);
+    } else {
+      cards[matchIdx] = {
+        ...cards[matchIdx],
+        quantity: nextQ,
+        updatedAt: new Date().toISOString()
+      };
+    }
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Sincronizza una modifica di UserInventory anche con il portfolio su Turso
  * per mantenere allineata la dashboard desktop esistente.
  */
 async function syncVariantToLegacyStores(ctx, enrichedVariant, language, deltaQty) {
+  return syncVariantsBatchToLegacyStores(ctx, [{ enrichedVariant, language, deltaQty }]);
+}
+
+async function syncVariantsBatchToLegacyStores(ctx, entries) {
   try {
     const current = ctx.getStoredPortfolio();
-    const cards = Array.isArray(current.cards) ? current.cards : [];
-    const wants = Array.isArray(current.wants) ? current.wants : [];
+    const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
+    const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
 
-    const matchIdx = cards.findIndex(
-      (c) =>
-        String(c.code || '').toUpperCase() === String(enrichedVariant.printedCode || '').toUpperCase() &&
-        String(c.rarity || '').toLowerCase() === String(enrichedVariant.rarity || '').toLowerCase() &&
-        String(c.language || '') === String(language || '')
-    );
-
-    if (deltaQty > 0) {
-      if (matchIdx >= 0) {
-        cards[matchIdx].quantity = (Number(cards[matchIdx].quantity) || 1) + deltaQty;
-        cards[matchIdx].updatedAt = new Date().toISOString();
-      } else {
-        const maxId = cards.reduce((m, c) => Math.max(m, Number(c.id) || 0, Number(c.num) || 0), 0) + 1;
-        cards.push({
-          id: maxId,
-          num: maxId,
-          game: enrichedVariant.gameId || 'yugioh',
-          name: enrichedVariant.name || enrichedVariant.englishName,
-          englishName: enrichedVariant.englishName || enrichedVariant.name,
-          expansion: enrichedVariant.expansion || '',
-          code: enrichedVariant.printedCode || '',
-          rarity: enrichedVariant.rarity || 'Rare',
-          edition: enrichedVariant.edition || '1st Edition',
-          language: language || 'Italiano (ITA)',
-          condition: 'Near Mint',
-          quantity: deltaQty,
-          cmMin: enrichedVariant.priceCache?.cmMin || 0,
-          cmTrend: enrichedVariant.priceCache?.cmTrend || 0,
-          ctMin: enrichedVariant.priceCache?.ctMin || 0,
-          ctTrend: enrichedVariant.priceCache?.ctTrend || 0,
-          ebMin: enrichedVariant.priceCache?.cmMin || 0,
-          ebTrend: enrichedVariant.priceCache?.ebTrend || enrichedVariant.priceCache?.cmTrend || 0,
-          blueprintId: enrichedVariant.externalIds?.cardtraderBlueprintId || null,
-          imageUrl: enrichedVariant.imageUrl || '',
-          imageUrlLarge: enrichedVariant.imageUrlLarge || '',
-          notes: `Catalogato via Scanner v2 (${enrichedVariant.finish || 'Standard'})`,
-          updatedAt: new Date().toISOString()
-        });
-      }
-      const saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'));
-      if (sharedCatalogStore) {
-        await sharedCatalogStore.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
-      }
-    } else if (deltaQty < 0 && matchIdx >= 0) {
-      const nextQ = (Number(cards[matchIdx].quantity) || 1) + deltaQty;
-      if (nextQ <= 0) {
-        cards.splice(matchIdx, 1);
-      } else {
-        cards[matchIdx].quantity = nextQ;
-      }
-      const saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'));
-      if (sharedCatalogStore) {
-        await sharedCatalogStore.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+    let changed = false;
+    let hasShrink = false;
+    for (const entry of entries || []) {
+      const delta = Number(entry?.deltaQty) || 0;
+      if (delta < 0) hasShrink = true;
+      if (applyVariantDeltaToCards(cards, entry.enrichedVariant, entry.language, delta)) {
+        changed = true;
       }
     }
+
+    if (!changed) {
+      return { tursoSynced: true, skipped: true };
+    }
+
+    const saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'), {
+      forceReplace: true,
+      allowShrink: hasShrink
+    });
+    const tursoSynced = saved?.tursoSynced !== false;
+    if (tursoSynced && sharedCatalogStore) {
+      await sharedCatalogStore.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+    }
+    return {
+      tursoSynced,
+      tursoError: saved?.tursoError || null,
+      lastUpdated: saved?.lastUpdated,
+      lastUpdatedIso: saved?.lastUpdatedIso
+    };
   } catch (e) {
     console.error('[syncVariantToLegacyStores] Errore:', e.message);
+    return { tursoSynced: false, tursoError: e.message };
   }
 }
 
@@ -790,7 +844,7 @@ async function handleScannerRequest(req, res, ctx) {
       });
       await store.flushSave();
 
-      await syncVariantToLegacyStores(
+      const legacySync = await syncVariantToLegacyStores(
         ctx,
         {
           ...up.variant,
@@ -809,6 +863,8 @@ async function handleScannerRequest(req, res, ctx) {
 
       sendJson(res, 200, {
         success: true,
+        tursoSynced: legacySync.tursoSynced,
+        ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
         variantId: up.variant.variantId,
         ...commitRes,
         archetypeHint
@@ -1178,6 +1234,7 @@ async function handleScannerRequest(req, res, ctx) {
       // Sezione 1.4 & Sezione 7: mostra il Resoconto di Conferma 1-tap di default
       // (auto-commit silenzioso solo se esplicitamente richiesto dal client)
       let autoCommitted = null;
+      let autoCommitTursoSynced = undefined;
       if (resolution.confidenceBand === 'A' && payload.allowAutoCommit === true && checkWriteAuth()) {
         const chosen = resolution.candidates[0];
         autoCommitted = store.addOrUpdateInventory({
@@ -1187,7 +1244,13 @@ async function handleScannerRequest(req, res, ctx) {
           roiSignature
         });
         await store.flushSave();
-        await syncVariantToLegacyStores(ctx, chosen, resolution.language, 1);
+        const legacySync = await syncVariantToLegacyStores(ctx, chosen, resolution.language, 1);
+        autoCommitTursoSynced = legacySync.tursoSynced;
+        autoCommitted = {
+          ...autoCommitted,
+          tursoSynced: legacySync.tursoSynced,
+          ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {})
+        };
         logTrace('autocommit_ok');
       }
 
@@ -1198,6 +1261,7 @@ async function handleScannerRequest(req, res, ctx) {
         timings: { visionMs, dbMs, totalMs },
         extracted,
         ...resolution,
+        ...(autoCommitTursoSynced !== undefined ? { tursoSynced: autoCommitTursoSynced } : {}),
         autoCommitted
       });
       return true;
@@ -1365,7 +1429,7 @@ async function handleScannerRequest(req, res, ctx) {
 
       const concept = store.data.concepts[variantObj.conceptId] || {};
       const slot = store.data.expansionSlots[variantObj.slotId] || {};
-      await syncVariantToLegacyStores(
+      const legacySync = await syncVariantToLegacyStores(
         ctx,
         {
           ...variantObj,
@@ -1384,6 +1448,8 @@ async function handleScannerRequest(req, res, ctx) {
 
       sendJson(res, 200, {
         success: true,
+        tursoSynced: legacySync.tursoSynced,
+        ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
         ...commitRes,
         archetypeHint
       });
@@ -1413,6 +1479,7 @@ async function handleScannerRequest(req, res, ctx) {
 
       let savedCount = 0;
       const results = [];
+      const legacyEntries = [];
 
       for (const entry of items) {
         const {
@@ -1462,13 +1529,11 @@ async function handleScannerRequest(req, res, ctx) {
           deltaQty: Number(deltaQty) || 1,
           roiSignature
         });
-        await store.flushSave();
 
         const concept = store.data.concepts[variantObj.conceptId] || {};
         const slot = store.data.expansionSlots[variantObj.slotId] || {};
-        await syncVariantToLegacyStores(
-          ctx,
-          {
+        legacyEntries.push({
+          enrichedVariant: {
             ...variantObj,
             name: concept.localizedNames?.it || concept.canonicalName,
             englishName: concept.canonicalName,
@@ -1477,17 +1542,22 @@ async function handleScannerRequest(req, res, ctx) {
             imageUrlLarge: concept.imageUrlLarge
           },
           language,
-          Number(deltaQty) || 1
-        );
+          deltaQty: Number(deltaQty) || 1
+        });
 
         savedCount += Number(deltaQty) || 1;
         results.push({ variantId: finalVariantId, ...commitRes });
       }
 
+      await store.flushSave();
+      const legacySync = await syncVariantsBatchToLegacyStores(ctx, legacyEntries);
+
       metaDeckRepository.invalidateRankingCache();
 
       sendJson(res, 200, {
         success: true,
+        tursoSynced: legacySync.tursoSynced,
+        ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
         savedCount,
         distinctCommitted: results.length,
         results
