@@ -30,7 +30,7 @@ const {
   resolveCandidatesAndConfidenceBand
 } = require('./scanner_engine');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
-const { FourLevelCatalogStore } = require('./tcg_architecture/four_level_store');
+const { FourLevelCatalogStore, inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
 const {
   computeStatisticalSynergies,
   computeSynergiesWithFallback,
@@ -142,8 +142,22 @@ function httpsGetJson(url, headers = {}, timeoutMs = 8000) {
   });
 }
 
+function normalizeYgoSetCodeToEn(rawQuery) {
+  const m = /^([A-Z0-9]{2,6})-(IT|DE|FR|ES|SP|PT|EN)([A-Z]{0,2}\d{1,4})$/i.exec(String(rawQuery || '').trim());
+  if (!m) return null;
+  return {
+    setCode: m[1].toUpperCase(),
+    langPart: m[2].toUpperCase(),
+    collectorNumber: m[3].toUpperCase(),
+    originalCode: `${m[1].toUpperCase()}-${m[2].toUpperCase()}${m[3].toUpperCase()}`,
+    normalizedEnCode: `${m[1].toUpperCase()}-EN${m[3].toUpperCase()}`
+  };
+}
+
 function searchLocalCatalogStore(store, gameId, query, limit = 25) {
   const q = String(query || '').trim().toLowerCase();
+  const ygoParsed = gameId === 'yugioh' ? normalizeYgoSetCodeToEn(query) : null;
+  const qEn = ygoParsed ? ygoParsed.normalizedEnCode.toLowerCase() : q;
   const concepts = Object.values(store.data.concepts || {}).filter((c) => c.gameId === gameId);
   const slotsByConcept = new Map();
   const variantsBySlot = new Map();
@@ -178,13 +192,19 @@ function searchLocalCatalogStore(store, gameId, query, limit = 25) {
       const colNumLower = String(slot.collectorNumber || '').toLowerCase();
       const setNameLower = String(slot.setName || '').toLowerCase();
       const slotMatches =
-        !q || setCodeLower.includes(q) || colNumLower.includes(q) || setNameLower.includes(q);
+        !q ||
+        setCodeLower.includes(q) ||
+        colNumLower.includes(q) ||
+        setNameLower.includes(q) ||
+        (ygoParsed &&
+          setCodeLower === ygoParsed.setCode.toLowerCase() &&
+          colNumLower === ygoParsed.collectorNumber.toLowerCase());
       if (slotMatches && q) codeMatch = true;
 
       if (variants.length > 0) {
         for (const v of variants) {
           const printedCodeLower = String(v.printedCode || '').toLowerCase();
-          if (q && printedCodeLower.includes(q)) codeMatch = true;
+          if (q && (printedCodeLower.includes(q) || (qEn !== q && printedCodeLower.includes(qEn)))) codeMatch = true;
           const finish = v.finish || 'Normale';
           matchingPrints.push({
             printKey: v.variantId,
@@ -916,6 +936,81 @@ async function handleScannerRequest(req, res, ctx) {
       let sourceUsed = localResults.length > 0 ? 'local_store' : 'empty';
       let warning = null;
 
+      // 1b. Per Yu-Gi-Oh!, se la query è un codice set (es. L26D-ITX11), normalizza -IT/-DE/-FR/-ES/-PT -> -EN
+      // prima di interrogare YGOPRODeck.
+      if (gameId === 'yugioh' && mergedByKey.size < limit) {
+        const ygoCode = normalizeYgoSetCodeToEn(q);
+        if (ygoCode) {
+          try {
+            const setInfo = await httpsGetJson(
+              `https://db.ygoprodeck.com/api/v7/cardsetsinfo.php?setcode=${encodeURIComponent(ygoCode.normalizedEnCode)}`
+            );
+            if (setInfo && setInfo.id) {
+              const cardInfo = await httpsGetJson(
+                `https://db.ygoprodeck.com/api/v7/cardinfo.php?id=${encodeURIComponent(String(setInfo.id))}`
+              );
+              const ygoCard = cardInfo?.data?.[0];
+              if (ygoCard) {
+                const imgSmall = ygoCard.card_images?.[0]?.image_url_small || '';
+                const imgLarge = ygoCard.card_images?.[0]?.image_url || imgSmall;
+                const prints = (Array.isArray(ygoCard.card_sets) ? ygoCard.card_sets : []).map((cs) => {
+                  const rawCode = String(cs.set_code || '').toUpperCase();
+                  const isMatched = rawCode === ygoCode.normalizedEnCode;
+                  const parts = rawCode.split('-');
+                  const sCode = parts[0] || ygoCode.setCode;
+                  const col = (parts[1] || '').replace(/^(EN|IT|DE|FR|ES|SP|PT)/i, '') || ygoCode.collectorNumber;
+                  return {
+                    printKey: `ygo_${ygoCard.id}_${rawCode}`,
+                    gameId: 'yugioh',
+                    cardName: ygoCard.name,
+                    englishName: ygoCard.name,
+                    setCode: sCode,
+                    setName: cs.set_name || sCode,
+                    collectorNumber: col,
+                    printedCode: isMatched ? ygoCode.originalCode : rawCode,
+                    printedTotal: null,
+                    rarity: cs.set_rarity || setInfo.set_rarity || 'Common',
+                    availableFinishes: ['Normale', 'Foil'],
+                    defaultFinish: /common/i.test(cs.set_rarity || '') ? 'Normale' : 'Foil',
+                    availableEditions: ['1st Edition', 'Unlimited', 'Limited Edition'],
+                    defaultEdition: '1st Edition',
+                    imageUrl: imgSmall,
+                    imageUrlLarge: imgLarge,
+                    priceEur: Number(cs.set_price) ? Number((Number(cs.set_price) * 0.92).toFixed(2)) : null,
+                    priceFoilEur: null,
+                    matchedQueryCode: isMatched,
+                    externalIds: {}
+                  };
+                });
+                const key = String(ygoCard.name || '').toLowerCase();
+                if (!mergedByKey.has(key)) {
+                  mergedByKey.set(key, {
+                    id: String(ygoCard.id),
+                    gameId: 'yugioh',
+                    name: ygoCard.name,
+                    englishName: ygoCard.name,
+                    subtitle: [ygoCard.type, ygoCard.attribute].filter(Boolean).join(' • ') || 'YUGIOH',
+                    imageUrl: imgSmall,
+                    imageUrlLarge: imgLarge,
+                    passcode: String(ygoCard.id),
+                    cardType: ygoCard.type || '',
+                    attribute: ygoCard.attribute || '',
+                    hp: null,
+                    oracleText: ygoCard.desc || '',
+                    prints,
+                    printsFetchRef: null,
+                    source: 'ygoprodeck_setcode'
+                  });
+                  sourceUsed = localResults.length > 0 ? 'local+ygoprodeck' : 'ygoprodeck';
+                }
+              }
+            }
+          } catch (_) {
+            // Set non ancora indicizzato su YGOPRODeck: prosegue senza errore bloccante
+          }
+        }
+      }
+
       // 2. Arricchimento esterno per Riftbound (JustTCG -> fallback CardTrader blueprints)
       if (gameId === 'riftbound' && mergedByKey.size < limit) {
         let fetchedExternal = false;
@@ -1390,7 +1485,9 @@ async function handleScannerRequest(req, res, ctx) {
         roiSignature = null,
         updateLanguage = false,
         newLanguage = null,
-        newCode = null
+        newCode = null,
+        updateRarity = false,
+        newRarity = null
       } = payload;
 
       if (!variantId && !inventoryId && !id && !key && !name && !cardId) {
@@ -1527,15 +1624,96 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
+      // Aggiornamento rapido rarità per carte già salvate (es. pill rarità in raffica auto-salvata)
+      if (updateRarity && newRarity) {
+        const cleanNewRarity = String(newRarity).trim();
+        const oldVar = variantId ? store.data.variants[variantId] : null;
+        if (oldVar && cleanNewRarity) {
+          const concept = store.data.concepts[oldVar.conceptId] || {};
+          const slot = store.data.expansionSlots[oldVar.slotId] || {};
+          const nextFinish = inferFinishFromRarity(cleanNewRarity);
+          const up = store.upsertCatalogChain({
+            game: oldVar.gameId,
+            name: concept.localizedNames?.it || concept.canonicalName,
+            englishName: concept.canonicalName,
+            passcode: concept.passcode,
+            hp: concept.hp,
+            expansion: slot.setName,
+            expansionCode: slot.setCode,
+            collectorNumber: slot.collectorNumber,
+            code: oldVar.printedCode,
+            rarity: cleanNewRarity,
+            finish: nextFinish,
+            edition: edition || oldVar.edition,
+            imageUrl: concept.imageUrl,
+            imageUrlLarge: concept.imageUrlLarge,
+            blueprintId: oldVar.externalIds?.cardtraderBlueprintId,
+            cmMin: oldVar.priceCache?.cmMin || 0,
+            cmTrend: oldVar.priceCache?.cmTrend || 0,
+            ctMin: oldVar.priceCache?.ctMin || 0,
+            ctTrend: oldVar.priceCache?.ctTrend || 0
+          });
+          const newVar = up.variant;
+          if (newVar.variantId !== oldVar.variantId) {
+            store.addOrUpdateInventory({
+              variantId: oldVar.variantId,
+              language,
+              deltaQty: -1,
+              roiSignature: null
+            });
+            const commitRes = store.addOrUpdateInventory({
+              variantId: newVar.variantId,
+              language,
+              deltaQty: 1,
+              roiSignature
+            });
+            await store.flushSave();
+
+            const commonMeta = {
+              name: concept.localizedNames?.it || concept.canonicalName,
+              englishName: concept.canonicalName,
+              expansion: slot.setName,
+              imageUrl: concept.imageUrl,
+              imageUrlLarge: concept.imageUrlLarge
+            };
+            const legacySync = await syncVariantsBatchToLegacyStores(ctx, [
+              { enrichedVariant: { ...oldVar, ...commonMeta }, language, deltaQty: -1 },
+              { enrichedVariant: { ...newVar, ...commonMeta }, language, deltaQty: 1 }
+            ]);
+            metaDeckRepository.invalidateRankingCache(oldVar.gameId);
+            sendJson(res, 200, {
+              success: true,
+              variantId: newVar.variantId,
+              rarity: newVar.rarity,
+              tursoSynced: legacySync.tursoSynced,
+              ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
+              ...commitRes
+            });
+            return true;
+          }
+          sendJson(res, 200, {
+            success: true,
+            variantId: oldVar.variantId,
+            rarity: oldVar.rarity
+          });
+          return true;
+        }
+      }
+
       let variantObj = variantId ? store.data.variants[variantId] : null;
 
       if (variantObj && numDelta >= 0) {
-        // Se l'utente ha cambiato l'edizione con il toggle 1-tap (es. da 1st Edition a Unlimited),
+        // Se l'utente ha cambiato edizione o rarità con i pill 1-tap,
         // genera/allinea la variante corrispondente sullo stesso ExpansionSlot!
         let finalVariantId = variantId;
-        if (edition && edition !== variantObj.edition) {
+        const requestedRarity = rarity ? String(rarity).trim() : '';
+        const editionChanged = Boolean(edition && edition !== variantObj.edition);
+        const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
+        if (editionChanged || rarityChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
+          const nextRarity = requestedRarity || variantObj.rarity;
+          const nextFinish = rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish;
           const up = store.upsertCatalogChain({
             game: variantObj.gameId,
             name: concept.localizedNames?.it || concept.canonicalName,
@@ -1546,9 +1724,9 @@ async function handleScannerRequest(req, res, ctx) {
             expansionCode: slot.setCode,
             collectorNumber: slot.collectorNumber,
             code: variantObj.printedCode,
-            rarity: variantObj.rarity,
-            finish: variantObj.finish,
-            edition,
+            rarity: nextRarity,
+            finish: nextFinish,
+            edition: edition || variantObj.edition,
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
             blueprintId: variantObj.externalIds?.cardtraderBlueprintId,
@@ -1780,6 +1958,7 @@ async function handleScannerRequest(req, res, ctx) {
         const {
           variantId,
           edition,
+          rarity,
           language = 'Italiano (ITA)',
           deltaQty = 1,
           roiSignature = null
@@ -1790,9 +1969,14 @@ async function handleScannerRequest(req, res, ctx) {
         if (!variantObj) continue;
 
         let finalVariantId = variantId;
-        if (edition && edition !== variantObj.edition) {
+        const requestedRarity = rarity ? String(rarity).trim() : '';
+        const editionChanged = Boolean(edition && edition !== variantObj.edition);
+        const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
+        if (editionChanged || rarityChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
+          const nextRarity = requestedRarity || variantObj.rarity;
+          const nextFinish = rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish;
           const up = store.upsertCatalogChain({
             game: variantObj.gameId,
             name: concept.localizedNames?.it || concept.canonicalName,
@@ -1803,9 +1987,9 @@ async function handleScannerRequest(req, res, ctx) {
             expansionCode: slot.setCode,
             collectorNumber: slot.collectorNumber,
             code: variantObj.printedCode,
-            rarity: variantObj.rarity,
-            finish: variantObj.finish,
-            edition,
+            rarity: nextRarity,
+            finish: nextFinish,
+            edition: edition || variantObj.edition,
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
             blueprintId: variantObj.externalIds?.cardtraderBlueprintId,

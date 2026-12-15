@@ -200,7 +200,7 @@ async function fetchHttpsJsonCached(url, timeoutMs = EXTERNAL_API_TIMEOUT_MS) {
 function buildGeminiPrompts(promptGameId) {
   const gameHints = {
     yugioh:
-      'Yu-Gi-Oh!: title at top; setCode + collectorNumber below artwork right (e.g. setCode "LDS2", collectorNumber "IT001" or "EN001") or bottom-left for Pendulum; edition ("1st Edition", "1a Edizione", "Limited Edition", "Unlimited") near set code or bottom-left.',
+      'Yu-Gi-Oh!: title at top; setCode + collectorNumber below artwork right (e.g. setCode "LDS2", collectorNumber "IT001" or "EN001") or bottom-left for Pendulum; 8-digit passcode at bottom-left corner (e.g. "84192580"); edition ("1st Edition", "1a Edizione", "Limited Edition", "Unlimited") near set code or bottom-left.',
     pokemon:
       'Pokémon: title at top; setCode at bottom-left/right (e.g. "SV04", "MEW", "SWSH12", "SVP") and collectorNumber as fraction (e.g. "123/198") or promo number.',
     magic:
@@ -212,18 +212,18 @@ function buildGeminiPrompts(promptGameId) {
   const systemInstruction =
     'You are a high-precision Trading Card Game (TCG) OCR engine tolerant to glare, foil reflections, and slight tilt. ' +
     'Read ONLY the single main, largest, most central card in the frame; ignore any secondary, partial, or background cards and ignore lore/effect body text. ' +
-    'CRITICAL CHARACTER DISAMBIGUATION for setCode and collectorNumber: ' +
+    'CRITICAL CHARACTER DISAMBIGUATION for setCode, collectorNumber, and passcode: ' +
     'never confuse visually similar characters: 0 vs O vs 8 vs B, 1 vs I vs L, 5 vs S, 2 vs Z. ' +
     'Carefully inspect glyph geometry (0 is narrow oval, O is round, 8 has two closed loops, B has a straight left stem; ' +
     '1 has top flag/base serif, I is a straight bar, L has bottom horizontal bar; 5 has flat top bar, S is curved; 2 has curved top + flat base, Z has sharp diagonal). ' +
     'Never hallucinate unreadable characters: if glare hides part of a code, leave that part empty and set confidence to "low" or "medium". ' +
     'Return STRICT JSON only matching: ' +
-    '{ "cards": [{ "cardName": "", "englishName": "", "setCode": "", "collectorNumber": "", "language": "", "edition": "", "confidence": "high|medium|low" }] }.';
+    '{ "cards": [{ "cardName": "", "englishName": "", "setCode": "", "collectorNumber": "", "passcode": "", "language": "", "edition": "", "confidence": "high|medium|low" }] }.';
 
   const userPrompt =
     `Active gameId: "${promptGameId}". ${gameHints[promptGameId] || ''} ` +
     'Extract ONLY the main largest central card in the frame into JSON: ' +
-    '{ "cards": [{ "cardName": "exact printed title on the card (e.g. A BAO A QU, L\'OMBRA SENZA LUCE)", "englishName": "official English TCG name (e.g. A Bao A Qu, the Lightless Shadow)", "setCode": "set prefix only, e.g. SUDA, LDS2, M21, SV04", "collectorNumber": "e.g. IT049, IT001, 042, 123/198", "language": "it|en|ja|de|fr|es|pt|ko", "edition": "1st Edition|Unlimited|Limited Edition|Standard", "confidence": "high|medium|low" }] }.';
+    '{ "cards": [{ "cardName": "exact printed title on the card (e.g. A BAO A QU, L\'OMBRA SENZA LUCE)", "englishName": "official English TCG name (e.g. A Bao A Qu, the Lightless Shadow)", "setCode": "set prefix only, e.g. SUDA, LDS2, L26D, M21, SV04", "collectorNumber": "e.g. IT049, ITX11, IT001, 042, 123/198", "passcode": "8-digit Yu-Gi-Oh! passcode at bottom-left if visible (e.g. 84192580), else empty", "language": "it|en|ja|de|fr|es|pt|ko", "edition": "1st Edition|Unlimited|Limited Edition|Standard", "confidence": "high|medium|low" }] }.';
 
   return { systemInstruction, userPrompt };
 }
@@ -276,7 +276,7 @@ function parseCardEntry(gameId, rawCard) {
   const combined = [rawSet, rawNum].filter(Boolean).join(rawSet.includes('-') || !rawNum ? '' : '-');
 
   if (storeGameId === 'yugioh') {
-    const ygoMatch = /\b([A-Z0-9]{2,6})-(IT|EN|DE|FR|SP|ES|PT|JP|AE|KR|[IEGFS])([A-Z]?\d{1,4})\b/i.exec(combined);
+    const ygoMatch = /\b([A-Z0-9]{2,6})-(IT|EN|DE|FR|SP|ES|PT|JP|AE|KR|[IEGFS])([A-Z]{0,2}\d{1,4})\b/i.exec(combined);
     if (ygoMatch) {
       setCode = ygoMatch[1].toUpperCase();
       const langPart = ygoMatch[2].toUpperCase();
@@ -287,7 +287,7 @@ function parseCardEntry(gameId, rawCard) {
     } else {
       if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
       if (rawNum) {
-        const numMatch = /^(IT|EN|DE|FR|SP|ES|PT|JP|AE|KR|[IEGFS])?([A-Z]?\d{1,4})$/i.exec(rawNum);
+        const numMatch = /^(IT|EN|DE|FR|SP|ES|PT|JP|AE|KR|[IEGFS])?([A-Z]{0,2}\d{1,4})$/i.exec(rawNum);
         if (numMatch) {
           collectorNumber = numMatch[2].toUpperCase();
           if (numMatch[1] && !rawCard?.language) {
@@ -323,13 +323,16 @@ function parseCardEntry(gameId, rawCard) {
     if (rawNum) collectorNumber = rawNum.toUpperCase();
   }
 
+  const rawPasscode = String(rawCard?.passcode || '').replace(/\s+/g, '').trim();
+  const passcode8Digit = /^\d{8}$/.test(rawPasscode) ? rawPasscode : null;
+
   return {
     printedName: cardName,
     canonicalEnglishName: englishName,
     nameConfidence,
     confidence: confLabel,
     footerConfidence: setCode ? 0.9 : 0.4,
-    passcode8Digit: rawCard?.passcode && /^\d{8}$/.test(String(rawCard.passcode).trim()) ? String(rawCard.passcode).trim() : null,
+    passcode8Digit,
     hpNumber: Number(rawCard?.hp) > 0 ? Number(rawCard.hp) : null,
     setCode,
     collectorNumber,
@@ -782,10 +785,16 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
 
   if (preCheck.level === 1 && preCheck.slots.length > 0 && preCheck.slots[0].variants.length > 0) {
     if (conceptMatchesOcrName(preCheck.slots[0].concept, ...searchNames)) {
-      return;
+      if (String(preCheck.slots[0].setName || '').includes('(da confermare)')) {
+        extracted.setNotInCatalog = true;
+        extracted.printDoubt = true;
+      } else {
+        return;
+      }
+    } else {
+      extracted.crossCheckMismatch = true;
+      extracted.printDoubt = true;
     }
-    extracted.crossCheckMismatch = true;
-    extracted.printDoubt = true;
   }
 
   if (storeGameId === 'yugioh') {
@@ -838,7 +847,12 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
           set_price: String(baseCmPrice || 0)
         }];
       } else if (extracted.setCode) {
+        const ocrNormalizedEn = extracted.fullPrintedCode
+          ? extracted.fullPrintedCode.replace(/-(IT|DE|FR|ES|SP|PT|JP|AE|KR)/i, '-EN').toUpperCase()
+          : '';
         const exactSetMatches = targetSets.filter((cs) => {
+          const rawCsCode = String(cs.set_code || '').toUpperCase().trim();
+          if (ocrNormalizedEn && rawCsCode === ocrNormalizedEn) return true;
           const p = mod.expansionPolicy.parseSetCode(cs.set_code || '');
           const numMatch =
             !extracted.collectorNumber ||
@@ -855,8 +869,39 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
             extracted.collectorNumber,
             (cs) => mod.expansionPolicy.parseSetCode(cs.set_code || '')
           );
-          targetSets = scored.slice(0, 3).map((s) => s.item);
+          targetSets = scored.slice(0, 4).map((s) => s.item);
           extracted.printDoubt = true;
+          extracted.setNotInCatalog = true;
+
+          // NON sovrascrivere MAI il setCode fisico letto dall'OCR: registra uno slot provvisorio
+          // con il codice fisico (es. L26D-ITX11) mantenendo nome e immagine esatti da YGOPRODeck.
+          const physicalNum = extracted.collectorNumber || '000';
+          const physicalCode =
+            extracted.fullPrintedCode || `${extracted.setCode}-${langIso.toUpperCase()}${physicalNum}`;
+          catalogStore.upsertCatalogChain({
+            game: 'yugioh',
+            name: extracted.printedName || ygoCard.name,
+            englishName: (!foundViaLocalized ? ygoCard.name : extracted.canonicalEnglishName) || ygoCard.name,
+            passcode: String(ygoCard.id || extracted.passcode8Digit || ''),
+            expansion: `Set ${extracted.setCode} (da confermare)`,
+            expansionCode: extracted.setCode,
+            collectorNumber: physicalNum,
+            code: physicalCode,
+            rarity: 'Common',
+            finish: inferFinishFromRarity('Common'),
+            edition: extracted.edition || '1st Edition',
+            cardType: ygoCard.type,
+            attribute: ygoCard.attribute,
+            level: ygoCard.level,
+            atk: ygoCard.atk,
+            def: ygoCard.def,
+            archetype: ygoCard.archetype,
+            imageUrl: imgSmall,
+            imageUrlLarge: imgLarge,
+            cmMin: baseCmPrice > 0 ? Number((baseCmPrice * 0.9).toFixed(2)) : 0,
+            cmTrend: baseCmPrice,
+            languageIso: langIso
+          });
         }
       }
 
@@ -1101,8 +1146,29 @@ async function resolveCandidatesAndConfidenceBand({
     }
   }
 
+  // Se il setCode fisico non era presente nel catalogo esterno, mantieni lo slot fisico al primo posto
+  // ma aggiungi anche le stampe note per passcode/nome nei candidates.
+  if (extracted.setNotInCatalog && dbQuery.slots.length > 0) {
+    const knownQuery = catalogStore.querySlotsThreeLevels({
+      gameId: storeGameId,
+      setCode: null,
+      collectorNumber: null,
+      totalY: extracted.printedTotalY,
+      ocrName: refreshedNames[0] || ocrName,
+      passcode: extracted.passcode8Digit,
+      hp: extracted.hpNumber
+    });
+    const seenIds = new Set(dbQuery.slots.map((s) => s.slotId));
+    const extraKnown = (knownQuery.slots || [])
+      .filter((s) => !seenIds.has(s.slotId) && conceptMatchesOcrName(s.concept, ...refreshedNames))
+      .slice(0, 4);
+    if (extraKnown.length > 0) {
+      dbQuery.slots = [...dbQuery.slots, ...extraKnown];
+    }
+  }
+
   // Ordina gli slot per prefisso set / distanza di Levenshtein minima rispetto al setCode letto
-  if (dbQuery.slots.length > 1 && extracted.setCode) {
+  if (dbQuery.slots.length > 1 && extracted.setCode && !extracted.setNotInCatalog) {
     dbQuery.slots = scoreAndSortSetsByCodeSimilarity(
       dbQuery.slots,
       extracted.setCode,
@@ -1217,7 +1283,10 @@ async function resolveCandidatesAndConfidenceBand({
     !hasExactSetMatch
   );
 
-  if (
+  if (extracted.setNotInCatalog) {
+    confidenceBand = 'B';
+    bandReason = `Codice set "${extracted.fullPrintedCode || extracted.setCode}" non ancora in catalogo — mantenuto codice fisico (conferma manuale).`;
+  } else if (
     !hasPrintDoubt &&
     degradationLevel === 1 &&
     slotCandidates.length === 1 &&
@@ -1257,11 +1326,16 @@ async function resolveCandidatesAndConfidenceBand({
         ? 'low'
         : extracted.confidence || 'medium';
 
-  const returnedCandidates = hasPrintDoubt
-    ? slotCandidates.length > 1
-      ? slotCandidates.slice(0, 3).map((s) => s.variants[0]).filter(Boolean)
-      : primaryVariants.slice(0, 3)
-    : primaryVariants;
+  const returnedCandidates = extracted.setNotInCatalog
+    ? [
+        primaryVariants[0],
+        ...slotCandidates.slice(1, 5).map((s) => s.variants[0]).filter(Boolean)
+      ].filter(Boolean)
+    : hasPrintDoubt
+      ? slotCandidates.length > 1
+        ? slotCandidates.slice(0, 3).map((s) => s.variants[0]).filter(Boolean)
+        : primaryVariants.slice(0, 3)
+      : primaryVariants;
 
   const confirmationReport = {
     cardIdentity: {
