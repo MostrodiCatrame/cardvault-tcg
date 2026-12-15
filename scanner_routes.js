@@ -1370,89 +1370,203 @@ async function handleScannerRequest(req, res, ctx) {
     try {
       const payload = await readJsonBody(req);
       const {
+        inventoryId,
+        id,
         variantId,
+        cardId,
+        name,
+        setCode,
+        code,
+        rarity,
         edition,
         language = 'Italiano (ITA)',
         deltaQty = 1,
         roiSignature = null
       } = payload;
 
-      if (!variantId) {
-        sendJson(res, 400, { success: false, error: 'variantId mancante' });
+      if (!variantId && !inventoryId && !id && !name && !cardId) {
+        sendJson(res, 400, { success: false, error: 'Identificativo carta o variantId mancante' });
         return true;
       }
 
-      let variantObj = store.data.variants[variantId];
-      if (!variantObj) {
-        sendJson(res, 404, { success: false, error: 'Variante non trovata nel catalogo a 4 livelli' });
-        return true;
-      }
+      const numDelta = Number(deltaQty) || 0;
+      let variantObj = variantId ? store.data.variants[variantId] : null;
 
-      // Se l'utente ha cambiato l'edizione con il toggle 1-tap (es. da 1st Edition a Unlimited),
-      // genera/allinea la variante corrispondente sullo stesso ExpansionSlot!
-      let finalVariantId = variantId;
-      if (edition && edition !== variantObj.edition) {
+      if (variantObj) {
+        // Se l'utente ha cambiato l'edizione con il toggle 1-tap (es. da 1st Edition a Unlimited),
+        // genera/allinea la variante corrispondente sullo stesso ExpansionSlot!
+        let finalVariantId = variantId;
+        if (edition && edition !== variantObj.edition) {
+          const concept = store.data.concepts[variantObj.conceptId] || {};
+          const slot = store.data.expansionSlots[variantObj.slotId] || {};
+          const up = store.upsertCatalogChain({
+            game: variantObj.gameId,
+            name: concept.localizedNames?.it || concept.canonicalName,
+            englishName: concept.canonicalName,
+            passcode: concept.passcode,
+            hp: concept.hp,
+            expansion: slot.setName,
+            expansionCode: slot.setCode,
+            collectorNumber: slot.collectorNumber,
+            code: variantObj.printedCode,
+            rarity: variantObj.rarity,
+            finish: variantObj.finish,
+            edition,
+            imageUrl: concept.imageUrl,
+            imageUrlLarge: concept.imageUrlLarge,
+            blueprintId: variantObj.externalIds?.cardtraderBlueprintId,
+            cmMin: variantObj.priceCache?.cmMin || 0,
+            cmTrend: variantObj.priceCache?.cmTrend || 0,
+            ctMin: variantObj.priceCache?.ctMin || 0,
+            ctTrend: variantObj.priceCache?.ctTrend || 0
+          });
+          variantObj = up.variant;
+          finalVariantId = up.variant.variantId;
+        }
+
+        const commitRes = store.addOrUpdateInventory({
+          variantId: finalVariantId,
+          language,
+          deltaQty: numDelta || 1,
+          roiSignature
+        });
+        await store.flushSave();
+
         const concept = store.data.concepts[variantObj.conceptId] || {};
         const slot = store.data.expansionSlots[variantObj.slotId] || {};
-        const up = store.upsertCatalogChain({
-          game: variantObj.gameId,
-          name: concept.localizedNames?.it || concept.canonicalName,
-          englishName: concept.canonicalName,
-          passcode: concept.passcode,
-          hp: concept.hp,
-          expansion: slot.setName,
-          expansionCode: slot.setCode,
-          collectorNumber: slot.collectorNumber,
-          code: variantObj.printedCode,
-          rarity: variantObj.rarity,
-          finish: variantObj.finish,
-          edition,
-          imageUrl: concept.imageUrl,
-          imageUrlLarge: concept.imageUrlLarge,
-          blueprintId: variantObj.externalIds?.cardtraderBlueprintId,
-          cmMin: variantObj.priceCache?.cmMin || 0,
-          cmTrend: variantObj.priceCache?.cmTrend || 0,
-          ctMin: variantObj.priceCache?.ctMin || 0,
-          ctTrend: variantObj.priceCache?.ctTrend || 0
+        const legacySync = await syncVariantToLegacyStores(
+          ctx,
+          {
+            ...variantObj,
+            name: concept.localizedNames?.it || concept.canonicalName,
+            englishName: concept.canonicalName,
+            expansion: slot.setName,
+            imageUrl: concept.imageUrl,
+            imageUrlLarge: concept.imageUrlLarge
+          },
+          language,
+          numDelta || 1
+        );
+
+        metaDeckRepository.invalidateRankingCache(variantObj.gameId);
+        const archetypeHint = buildLightweightArchetypeHint(store, concept, variantObj.gameId);
+
+        sendJson(res, 200, {
+          success: true,
+          tursoSynced: legacySync.tursoSynced,
+          ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
+          ...commitRes,
+          archetypeHint
         });
-        variantObj = up.variant;
-        finalVariantId = up.variant.variantId;
+        return true;
       }
 
-      const commitRes = store.addOrUpdateInventory({
-        variantId: finalVariantId,
-        language,
-        deltaQty: Number(deltaQty) || 1,
-        roiSignature
+      // Fallback diretto sull'inventario utente: non bloccare se la variante non è nel seed a 4 livelli
+      const existingInv = store.findInventoryItem({
+        inventoryId,
+        id,
+        variantId,
+        cardId,
+        name,
+        setCode: setCode || code,
+        rarity,
+        edition,
+        language
       });
-      await store.flushSave();
 
-      const concept = store.data.concepts[variantObj.conceptId] || {};
-      const slot = store.data.expansionSlots[variantObj.slotId] || {};
-      const legacySync = await syncVariantToLegacyStores(
-        ctx,
-        {
-          ...variantObj,
-          name: concept.localizedNames?.it || concept.canonicalName,
-          englishName: concept.canonicalName,
-          expansion: slot.setName,
-          imageUrl: concept.imageUrl,
-          imageUrlLarge: concept.imageUrlLarge
-        },
-        language,
-        Number(deltaQty) || 1
-      );
+      if (existingInv) {
+        const commitRes = store.adjustDirectInventory(existingInv, {
+          deltaQty: numDelta,
+          roiSignature
+        });
+        await store.flushSave();
 
-      metaDeckRepository.invalidateRankingCache(variantObj.gameId);
-      const archetypeHint = buildLightweightArchetypeHint(store, concept, variantObj.gameId);
+        const concept = store.data.concepts[existingInv.conceptId] || {};
+        const slot = store.data.expansionSlots[existingInv.slotId] || {};
+        const catVariant = store.data.variants[existingInv.variantId] || {};
+        const legacySync = await syncVariantToLegacyStores(
+          ctx,
+          {
+            ...catVariant,
+            gameId: existingInv.gameId || catVariant.gameId || 'yugioh',
+            printedCode: catVariant.printedCode || existingInv.code || code || setCode || '',
+            rarity: catVariant.rarity || existingInv.rarity || rarity || 'Common',
+            finish: catVariant.finish || existingInv.finish || 'Standard',
+            edition: catVariant.edition || existingInv.edition || edition || '1st Edition',
+            name: concept.localizedNames?.it || concept.canonicalName || existingInv.name || name || '',
+            englishName: concept.canonicalName || existingInv.englishName || name || '',
+            expansion: slot.setName || existingInv.expansion || '',
+            imageUrl: concept.imageUrl || existingInv.imageUrl || '',
+            imageUrlLarge: concept.imageUrlLarge || existingInv.imageUrlLarge || ''
+          },
+          existingInv.language || language,
+          numDelta
+        );
 
-      sendJson(res, 200, {
-        success: true,
-        tursoSynced: legacySync.tursoSynced,
-        ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
-        ...commitRes,
-        archetypeHint
+        if (existingInv.gameId) {
+          metaDeckRepository.invalidateRankingCache(existingInv.gameId);
+        }
+        const archetypeHint = existingInv.conceptId
+          ? buildLightweightArchetypeHint(store, concept, existingInv.gameId)
+          : null;
+
+        sendJson(res, 200, {
+          success: true,
+          tursoSynced: legacySync.tursoSynced,
+          ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
+          ...commitRes,
+          archetypeHint
+        });
+        return true;
+      }
+
+      // Fallback finale su portfolio legacy (Turso cards table) se non ancora indicizzato in store.data.inventory
+      const current = ctx.getStoredPortfolio ? ctx.getStoredPortfolio() : { cards: [], wants: [] };
+      const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
+      const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
+      const norm = (v) => String(v || '').trim().toLowerCase();
+      const targetId = inventoryId || id;
+      const matchIdx = cards.findIndex((c) => {
+        if (targetId && (String(c.id) === String(targetId) || c.inventoryId === targetId)) return true;
+        if (variantId && c.variantId === variantId && (!language || norm(c.language) === norm(language))) return true;
+        const nameMatch = name && (norm(c.name) === norm(name) || norm(c.englishName) === norm(name));
+        if (!nameMatch) return false;
+        const setTarget = norm(setCode || code);
+        if (setTarget && norm(c.code) !== setTarget && norm(c.setCode) !== setTarget) return false;
+        if (rarity && norm(c.rarity) && norm(c.rarity) !== norm(rarity)) return false;
+        if (edition && norm(c.edition) && norm(c.edition) !== norm(edition)) return false;
+        if (language && norm(c.language) !== norm(language)) return false;
+        return true;
       });
+
+      if (matchIdx >= 0) {
+        const nextQty = Math.max(0, (Number(cards[matchIdx].quantity) || 1) + numDelta);
+        let updatedItem = null;
+        if (nextQty === 0) {
+          cards.splice(matchIdx, 1);
+        } else {
+          updatedItem = {
+            ...cards[matchIdx],
+            quantity: nextQty,
+            updatedAt: new Date().toISOString()
+          };
+          cards[matchIdx] = updatedItem;
+        }
+        const saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'), {
+          forceReplace: true,
+          allowShrink: numDelta < 0
+        });
+        sendJson(res, 200, {
+          success: true,
+          tursoSynced: saved?.tursoSynced !== false,
+          ...(saved?.tursoError ? { tursoError: saved.tursoError } : {}),
+          inventoryItem: updatedItem
+        });
+        return true;
+      }
+
+      sendJson(res, 404, { success: false, error: 'Carta non trovata nell\'inventario utente' });
+      return true;
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
     }

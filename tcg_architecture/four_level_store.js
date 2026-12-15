@@ -450,6 +450,147 @@ class FourLevelCatalogStore {
     };
   }
 
+  /**
+   * Ricerca diretta nell'inventario utente per id/inventoryId, variantId o chiave composta
+   * (cardId/name + setCode + rarity + edition + language), senza richiedere la presenza
+   * della variante nel catalogo statico a 4 livelli.
+   */
+  findInventoryItem({
+    inventoryId = null,
+    id = null,
+    variantId = null,
+    cardId = null,
+    name = null,
+    setCode = null,
+    rarity = null,
+    edition = null,
+    language = null
+  } = {}) {
+    const norm = (v) => String(v || '').trim().toLowerCase();
+    const targetId = inventoryId || id;
+    if (targetId && this.data.inventory[targetId]) {
+      return this.data.inventory[targetId];
+    }
+
+    const items = Object.values(this.data.inventory || {});
+    if (targetId) {
+      const byId = items.find((inv) => inv.inventoryId === targetId || inv.id === targetId);
+      if (byId) return byId;
+    }
+
+    if (variantId) {
+      if (language) {
+        const directKey = `${variantId}__${slugify(language)}`;
+        if (this.data.inventory[directKey]) return this.data.inventory[directKey];
+        const byVarLang = items.find(
+          (inv) => inv.variantId === variantId && norm(inv.language) === norm(language)
+        );
+        if (byVarLang) return byVarLang;
+      }
+      const byVar = items.find((inv) => inv.variantId === variantId);
+      if (byVar) return byVar;
+    }
+
+    const targetCardId = norm(cardId);
+    const targetName = norm(name);
+    const targetSet = norm(setCode);
+    const targetRarity = norm(rarity);
+    const targetEdition = norm(edition);
+    const targetLang = norm(language);
+
+    if (!targetCardId && !targetName) return null;
+
+    return (
+      items.find((inv) => {
+        const variant = this.data.variants[inv.variantId] || {};
+        const slot = this.data.expansionSlots[inv.slotId] || {};
+        const concept = this.data.concepts[inv.conceptId] || {};
+
+        const cardMatch = targetCardId
+          ? norm(inv.conceptId) === targetCardId ||
+            norm(inv.cardId) === targetCardId ||
+            norm(concept.passcode) === targetCardId
+          : norm(inv.name) === targetName ||
+            norm(concept.localizedNames?.it) === targetName ||
+            norm(concept.canonicalName) === targetName;
+        if (!cardMatch) return false;
+
+        if (targetSet) {
+          const itemSet = norm(inv.setCode || slot.setCode || variant.printedCode || inv.code);
+          if (itemSet && itemSet !== targetSet) return false;
+        }
+        if (targetRarity) {
+          const itemRarity = norm(inv.rarity || variant.rarity);
+          if (itemRarity && itemRarity !== targetRarity) return false;
+        }
+        if (targetEdition) {
+          const itemEdition = norm(inv.edition || variant.edition);
+          if (itemEdition && itemEdition !== targetEdition) return false;
+        }
+        if (targetLang && norm(inv.language) !== targetLang) return false;
+
+        return true;
+      }) || null
+    );
+  }
+
+  /**
+   * Aggiorna direttamente una voce già presente in UserInventory (+1, -1 o rimozione a 0)
+   * usando i dati del catalogo a 4 livelli solo come arricchimento opzionale.
+   */
+  adjustDirectInventory(existingInv, { deltaQty = 1, roiSignature = null } = {}) {
+    const invId = existingInv.inventoryId;
+    const setId = existingInv.setId;
+    const setBefore = setId && this.data.sets[setId] ? this.recomputeSetProgress(setId) : null;
+    const prevPct = setBefore ? setBefore.fullSet.pct : 0;
+    const prevSlotOwned = existingInv.slotId ? this.isSlotOwned(existingInv.slotId) : false;
+
+    const nextQty = Math.max(0, (Number(existingInv.quantity) || 0) + (Number(deltaQty) || 0));
+    if (nextQty === 0) {
+      delete this.data.inventory[invId];
+      this._dirty.deletedInventory.add(invId);
+      this._dirty.inventory.delete(invId);
+    } else {
+      let mergedRoi = existingInv.roiSignature || null;
+      if (Array.isArray(roiSignature) && roiSignature.length > 0) {
+        if (Array.isArray(mergedRoi) && mergedRoi.length === roiSignature.length) {
+          mergedRoi = mergedRoi.map((v, i) => Number((v * 0.6 + roiSignature[i] * 0.4).toFixed(4)));
+        } else {
+          mergedRoi = roiSignature;
+        }
+      }
+
+      this.data.inventory[invId] = {
+        ...existingInv,
+        quantity: nextQty,
+        roiSignature: mergedRoi,
+        updatedAt: new Date().toISOString()
+      };
+      this._dirty.inventory.add(invId);
+      this._dirty.deletedInventory.delete(invId);
+    }
+
+    let setAfter = null;
+    if (setId && this.data.sets[setId]) {
+      setAfter = this.recomputeSetProgress(setId);
+      this._dirty.expansionProgress.add(setId);
+    }
+    const nextPct = setAfter ? setAfter.fullSet.pct : 0;
+    const setObj = setId ? this.data.sets[setId] : null;
+    const isNewSlotForSet = !prevSlotOwned && nextQty > 0;
+
+    this.save();
+
+    return {
+      inventoryItem: this.data.inventory[invId] || null,
+      isNewSlotForSet,
+      expansionDeltaBadge: isNewSlotForSet
+        ? `Nuova per ${setObj?.setName || setId}: ${prevPct}% → ${nextPct}%`
+        : `${setObj?.setName || ''}: x${nextQty} copie in inventario (${nextPct}% set)`,
+      setProgress: setAfter
+    };
+  }
+
   isSlotOwned(slotId) {
     return Object.values(this.data.inventory).some(
       (inv) => inv.slotId === slotId && inv.quantity > 0
