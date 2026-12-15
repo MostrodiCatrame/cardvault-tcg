@@ -955,6 +955,15 @@ class FourLevelCatalogStore {
           edition: variant.edition || '',
           visualHint: variant.visualHint || '',
           externalIds: variant.externalIds || {},
+          price:
+            Number(
+              variant.priceCache?.marketAvgEur ||
+                variant.priceCache?.cmTrend ||
+                variant.priceCache?.ctTrend ||
+                variant.priceCache?.cmMin ||
+                variant.priceCache?.ctMin ||
+                0
+            ) || 0,
           prices: variant.priceCache || {}
         };
       })

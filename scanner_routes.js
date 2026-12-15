@@ -712,6 +712,143 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
   }
 }
 
+function getEffectiveItemUnitPrice(it) {
+  return (
+    Number(it?.price) ||
+    Number(it?.prices?.marketAvgEur) ||
+    Number(it?.prices?.cmTrend) ||
+    Number(it?.prices?.ctTrend) ||
+    Number(it?.prices?.cmMin) ||
+    Number(it?.prices?.ctMin) ||
+    0
+  );
+}
+
+async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, language }) {
+  const result = { cmMin: 0, cmTrend: 0, ctMin: 0, ctTrend: 0, ebTrend: 0, blueprintId: null, source: null };
+  const engName = String(concept?.canonicalName || concept?.localizedNames?.it || '').trim();
+  const printedCode = String(variant?.printedCode || '').trim().toUpperCase();
+  const rarity = String(variant?.rarity || '').trim();
+  const finish = String(variant?.finish || '').trim().toLowerCase();
+  const isFoil = finish.includes('foil') || /secret|ultra|super|starlight|ghost|ultimate|collector|foil/i.test(rarity);
+
+  // 1. CardTrader (se token configurato)
+  if (typeof ctx.getCardTraderToken === 'function' && ctx.getCardTraderToken() && typeof ctx.fetchCardTraderPrice === 'function') {
+    try {
+      const ygoNorm = gameId === 'yugioh' ? normalizeYgoSetCodeToEn(printedCode) : null;
+      const ctRes = await ctx.fetchCardTraderPrice({
+        blueprintId: variant?.externalIds?.cardtraderBlueprintId || null,
+        code: ygoNorm ? ygoNorm.normalizedEnCode : printedCode,
+        englishName: engName,
+        name: concept?.localizedNames?.it || engName,
+        expansion: slot?.setName || '',
+        rarity,
+        language: language || 'Italiano (ITA)',
+        edition: variant?.edition || '1st Edition',
+        ctMin: variant?.priceCache?.ctMin || 0,
+        ctTrend: variant?.priceCache?.ctTrend || 0
+      });
+      if (ctRes?.success && Number(ctRes.listingsCount) > 0) {
+        if (Number(ctRes.minPrice) > 0) result.ctMin = Number(ctRes.minPrice);
+        if (Number(ctRes.trendPrice) > 0) result.ctTrend = Number(ctRes.trendPrice);
+        if (ctRes.blueprintId) result.blueprintId = ctRes.blueprintId;
+        result.source = 'cardtrader';
+      }
+    } catch (_) {
+      // Non blocca il fallback sugli altri provider
+    }
+  }
+
+  // 2. Provider specifici per gioco
+  if (gameId === 'yugioh') {
+    try {
+      const ygoNorm = normalizeYgoSetCodeToEn(printedCode);
+      let ygoCard = null;
+      if (ygoNorm) {
+        const setInfo = await httpsGetJson(
+          `https://db.ygoprodeck.com/api/v7/cardsetsinfo.php?setcode=${encodeURIComponent(ygoNorm.normalizedEnCode)}`
+        ).catch(() => null);
+        if (setInfo?.id) {
+          const ci = await httpsGetJson(
+            `https://db.ygoprodeck.com/api/v7/cardinfo.php?id=${encodeURIComponent(String(setInfo.id))}`
+          ).catch(() => null);
+          ygoCard = ci?.data?.[0] || null;
+        }
+      }
+      if (!ygoCard && engName) {
+        const ci = await httpsGetJson(
+          `https://db.ygoprodeck.com/api/v7/cardinfo.php?name=${encodeURIComponent(engName)}`
+        ).catch(() => null);
+        ygoCard = ci?.data?.[0] || null;
+      }
+      if (ygoCard) {
+        const sets = Array.isArray(ygoCard.card_sets) ? ygoCard.card_sets : [];
+        const targetCode = ygoNorm ? ygoNorm.normalizedEnCode : printedCode;
+        const targetRarity = rarity.toLowerCase();
+        const exactMatch =
+          sets.find((s) => String(s.set_code || '').toUpperCase() === targetCode && String(s.set_rarity || '').toLowerCase() === targetRarity) ||
+          sets.find((s) => String(s.set_code || '').toUpperCase() === targetCode) ||
+          sets.find((s) => targetRarity && String(s.set_rarity || '').toLowerCase() === targetRarity);
+        const setPriceEur = exactMatch && Number(exactMatch.set_price) > 0 ? Number((Number(exactMatch.set_price) * 0.92).toFixed(2)) : 0;
+        const cmFloor = Number(ygoCard.card_prices?.[0]?.cardmarket_price) || 0;
+        const chosenCm = setPriceEur > 0 ? setPriceEur : cmFloor;
+        if (chosenCm > 0) {
+          result.cmTrend = chosenCm;
+          if (cmFloor > 0) result.cmMin = cmFloor;
+          result.source = result.source ? `${result.source}+ygoprodeck` : 'ygoprodeck';
+        }
+      }
+    } catch (_) {}
+  } else if (gameId === 'mtg') {
+    try {
+      const setCode = String(slot?.setCode || '').trim().toLowerCase();
+      const colNum = String(slot?.collectorNumber || '').trim().toLowerCase();
+      let scry = null;
+      if (setCode && colNum && setCode !== 'misc') {
+        scry = await httpsGetJson(`https://api.scryfall.com/cards/${encodeURIComponent(setCode)}/${encodeURIComponent(colNum)}`).catch(() => null);
+      }
+      if (!scry && engName) {
+        scry = await httpsGetJson(`https://api.scryfall.com/cards/named?exact=${encodeURIComponent(engName)}`).catch(() => null);
+      }
+      if (scry?.prices) {
+        const eurRaw = isFoil ? (scry.prices.eur_foil || scry.prices.eur) : (scry.prices.eur || scry.prices.eur_foil);
+        const usdRaw = isFoil ? (scry.prices.usd_foil || scry.prices.usd) : (scry.prices.usd || scry.prices.usd_foil);
+        const pEur = Number(eurRaw) > 0 ? Number(eurRaw) : (Number(usdRaw) > 0 ? Number((Number(usdRaw) * 0.92).toFixed(2)) : 0);
+        if (pEur > 0) {
+          result.cmTrend = pEur;
+          result.cmMin = pEur;
+          result.source = result.source ? `${result.source}+scryfall` : 'scryfall';
+        }
+      }
+    } catch (_) {}
+  } else if (gameId === 'pokemon') {
+    try {
+      const setCode = String(slot?.setCode || '').trim().toLowerCase();
+      const colNum = String(slot?.collectorNumber || '').trim();
+      let tcgCard = null;
+      if (setCode && colNum && setCode !== 'misc') {
+        tcgCard = await httpsGetJson(`https://api.tcgdex.net/v2/en/cards/${encodeURIComponent(`${setCode}-${colNum}`)}`).catch(() => null);
+      }
+      if (!tcgCard && engName) {
+        const list = await httpsGetJson(`https://api.tcgdex.net/v2/en/cards?name=${encodeURIComponent(engName)}`).catch(() => null);
+        if (Array.isArray(list) && list.length > 0 && list[0]?.id) {
+          tcgCard = await httpsGetJson(`https://api.tcgdex.net/v2/en/cards/${encodeURIComponent(list[0].id)}`).catch(() => null);
+        }
+      }
+      const cm = tcgCard?.pricing?.cardmarket;
+      const trend = Number(cm?.trend || cm?.avg || cm?.low || 0);
+      const low = Number(cm?.low || trend || 0);
+      if (trend > 0) {
+        result.cmTrend = Number(trend.toFixed(2));
+        if (low > 0) result.cmMin = Number(low.toFixed(2));
+        result.source = result.source ? `${result.source}+tcgdex` : 'tcgdex';
+      }
+    } catch (_) {}
+  }
+
+  return result;
+}
+
 async function handleScannerRequest(req, res, ctx) {
   const parsedUrl = new URL(req.url, `http://localhost:${ctx.PORT || 3000}`);
   const urlPath = parsedUrl.pathname;
@@ -759,10 +896,10 @@ async function handleScannerRequest(req, res, ctx) {
   if (urlPath === '/api/arch/workspaces' && req.method === 'GET') {
     const allInv = store.getEnrichedInventory(null);
     const totalGlobalValueEur = allInv.reduce(
-      (sum, it) => sum + (Number(it.prices?.marketAvgEur || it.prices?.cmTrend || 0) * (it.quantity || 1)),
+      (sum, it) => sum + (getEffectiveItemUnitPrice(it) * (Number(it.quantity) || 0)),
       0
     );
-    const totalGlobalCopies = allInv.reduce((sum, it) => sum + (it.quantity || 1), 0);
+    const totalGlobalCopies = allInv.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
 
     sendJson(res, 200, {
       success: true,
@@ -781,16 +918,152 @@ async function handleScannerRequest(req, res, ctx) {
     const gameId = parsedUrl.searchParams.get('gameId') || 'yugioh';
     const items = store.getEnrichedInventory(gameId);
     const compartmentValueEur = items.reduce(
-      (sum, it) => sum + (Number(it.prices?.marketAvgEur || it.prices?.cmTrend || 0) * (it.quantity || 1)),
+      (sum, it) => sum + (getEffectiveItemUnitPrice(it) * (Number(it.quantity) || 0)),
       0
     );
     sendJson(res, 200, {
       success: true,
       gameId,
       totalValueEur: Number(compartmentValueEur.toFixed(2)),
-      totalCopies: items.reduce((s, i) => s + i.quantity, 0),
+      totalCopies: items.reduce((s, i) => s + (Number(i.quantity) || 0), 0),
       items
     });
+    return true;
+  }
+
+  // 2a. Refresh reale quotazioni prezzi per il compartimento attivo (batching + rate-limit sicuro per Render Free)
+  if (urlPath === '/api/arch/inventory/refresh-prices' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req).catch(() => ({}));
+      const gameId = normalizeCanonicalGameId(payload.gameId || parsedUrl.searchParams.get('gameId') || 'yugioh');
+      const batchLimit = Math.min(25, Math.max(1, parseInt(payload.limit, 10) || 15));
+      const force = Boolean(payload.force);
+      const deadlineMs = Date.now() + 18000;
+
+      const invItems = store.getEnrichedInventory(gameId);
+      const seenVariants = new Set();
+      const candidates = [];
+      for (const it of invItems) {
+        if (!it.variantId || seenVariants.has(it.variantId)) continue;
+        seenVariants.add(it.variantId);
+        const variant = store.data.variants[it.variantId];
+        if (!variant) continue;
+        const expired = !variant.priceCache?.ttlExpiresAt || variant.priceCache.ttlExpiresAt <= Date.now();
+        const hasNoPrice = getEffectiveItemUnitPrice(it) <= 0;
+        if (force || expired || hasNoPrice) {
+          candidates.push({ it, variant });
+        }
+      }
+
+      const toProcess = (candidates.length > 0 ? candidates : invItems
+        .filter((it) => it.variantId && store.data.variants[it.variantId])
+        .reduce((acc, it) => {
+          if (!acc.some((x) => x.it.variantId === it.variantId)) {
+            acc.push({ it, variant: store.data.variants[it.variantId] });
+          }
+          return acc;
+        }, [])
+      ).slice(0, batchLimit);
+
+      let updatedCount = 0;
+      let failedCount = 0;
+      const legacyToSync = [];
+
+      for (const { it, variant } of toProcess) {
+        if (Date.now() > deadlineMs) break;
+        const concept = store.data.concepts[variant.conceptId] || {};
+        const slot = store.data.expansionSlots[variant.slotId] || {};
+        try {
+          const live = await fetchLivePriceForVariant(ctx, {
+            gameId,
+            concept,
+            slot,
+            variant,
+            language: it.language
+          });
+
+          const prev = variant.priceCache || {};
+          const nextCmMin = live.cmMin > 0 ? live.cmMin : (Number(prev.cmMin) || 0);
+          const nextCmTrend = live.cmTrend > 0 ? live.cmTrend : (Number(prev.cmTrend) || 0);
+          const nextCtMin = live.ctMin > 0 ? live.ctMin : (Number(prev.ctMin) || 0);
+          const nextCtTrend = live.ctTrend > 0 ? live.ctTrend : (Number(prev.ctTrend) || 0);
+          const nextEbTrend = live.ebTrend > 0 ? live.ebTrend : (Number(prev.ebTrend) || 0);
+
+          const avgPool = [nextCmTrend, nextCtTrend, nextEbTrend].filter((p) => p > 0);
+          const nextMarketAvg = avgPool.length > 0
+            ? Number((avgPool.reduce((a, b) => a + b, 0) / avgPool.length).toFixed(2))
+            : (Number(prev.marketAvgEur) || 0);
+
+          if (live.source) {
+            variant.priceCache = {
+              cmMin: nextCmMin,
+              cmTrend: nextCmTrend,
+              ctMin: nextCtMin,
+              ctTrend: nextCtTrend,
+              ebTrend: nextEbTrend,
+              marketAvgEur: nextMarketAvg,
+              updatedAt: new Date().toISOString(),
+              ttlExpiresAt: Date.now() + 24 * 60 * 60 * 1000
+            };
+            if (live.blueprintId) {
+              variant.externalIds = { ...(variant.externalIds || {}), cardtraderBlueprintId: live.blueprintId };
+            }
+            store._dirty.variants.add(variant.variantId);
+            updatedCount++;
+            legacyToSync.push({
+              enrichedVariant: {
+                ...variant,
+                name: concept.localizedNames?.it || concept.canonicalName,
+                englishName: concept.canonicalName,
+                expansion: slot.setName,
+                imageUrl: concept.imageUrl,
+                imageUrlLarge: concept.imageUrlLarge
+              },
+              language: it.language || 'Italiano (ITA)',
+              deltaQty: 0
+            });
+          } else {
+            failedCount++;
+          }
+        } catch (_) {
+          failedCount++;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      let tursoSynced = true;
+      let tursoError = null;
+      if (updatedCount > 0) {
+        await store.save();
+        await store.flushSave();
+        if (legacyToSync.length > 0) {
+          const legacyRes = await syncVariantsBatchToLegacyStores(ctx, legacyToSync);
+          tursoSynced = legacyRes.tursoSynced !== false;
+          tursoError = legacyRes.tursoError || null;
+        }
+      }
+
+      const refreshedItems = store.getEnrichedInventory(gameId);
+      const compartmentValueEur = refreshedItems.reduce(
+        (sum, it) => sum + (getEffectiveItemUnitPrice(it) * (Number(it.quantity) || 0)),
+        0
+      );
+
+      sendJson(res, 200, {
+        success: true,
+        gameId,
+        updatedCount,
+        failedCount,
+        remainingCount: Math.max(0, candidates.length - toProcess.length),
+        tursoSynced,
+        ...(tursoError ? { tursoError } : {}),
+        totalValueEur: Number(compartmentValueEur.toFixed(2)),
+        totalCopies: refreshedItems.reduce((s, i) => s + (Number(i.quantity) || 0), 0),
+        items: refreshedItems
+      });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
     return true;
   }
 
