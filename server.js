@@ -379,78 +379,142 @@ function getTargetConditions(condStr) {
   return ['Near Mint', 'Slightly Played', 'Moderately Played', 'Played', 'Poor'];
 }
 
+function extractBlueprintCollectorNumber(bp) {
+  if (!bp || typeof bp !== 'object') return '';
+  const fp = bp.fixed_properties || {};
+  return String(fp.collector_number || fp.number || fp.code || bp.collector_number || '').trim().toUpperCase();
+}
+
+function buildNormalizedCodeCandidates(rawCode, expCode = '') {
+  const code = String(rawCode || '').trim().toUpperCase();
+  if (!code) return { candidates: new Set(), bareNum: '', bareNumNoZero: '' };
+
+  const candidates = new Set([code]);
+  // Es: SOI-EN002, SOI-IT002, SOI-002 -> setPrefix="SOI", numPart="002"
+  const m = /^([A-Z0-9]{2,6})-(?:IT|DE|FR|ES|SP|PT|EN|JP|JA|AE|KR)?([A-Z]{0,2}\d{1,4}[A-Z]?)$/i.exec(code);
+  let setPrefix = String(expCode || '').trim().toUpperCase();
+  let numPart = '';
+  if (m) {
+    setPrefix = m[1].toUpperCase();
+    numPart = m[2].toUpperCase();
+  } else if (code.includes('-')) {
+    const parts = code.split('-');
+    setPrefix = parts[0].toUpperCase();
+    numPart = parts.slice(1).join('-').replace(/^(?:IT|DE|FR|ES|SP|PT|EN|JP|JA|AE|KR)/i, '').toUpperCase();
+  } else {
+    numPart = code;
+  }
+
+  const bareNumNoZero = numPart.replace(/^0+(?=\d)/, '');
+  if (setPrefix && numPart) {
+    candidates.add(`${setPrefix}-EN${numPart}`);
+    candidates.add(`${setPrefix}-${numPart}`);
+  }
+  if (numPart) {
+    candidates.add(numPart);
+  }
+  if (bareNumNoZero) {
+    candidates.add(bareNumNoZero);
+    if (setPrefix) {
+      candidates.add(`${setPrefix}-${bareNumNoZero}`);
+      candidates.add(`${setPrefix}-EN${bareNumNoZero}`);
+    }
+  }
+  return { candidates, bareNum: numPart, bareNumNoZero };
+}
+
+function blueprintMatchesCode(bp, codeInfo) {
+  if (!codeInfo || codeInfo.candidates.size === 0) return false;
+  const bpNum = extractBlueprintCollectorNumber(bp);
+  if (!bpNum) return false;
+  if (codeInfo.candidates.has(bpNum)) return true;
+  const bpBare = bpNum.replace(/^[A-Z0-9]{2,6}-(?:IT|DE|FR|ES|SP|PT|EN|JP|JA|AE|KR)?/i, '');
+  const bpBareNoZero = bpBare.replace(/^0+(?=\d)/, '');
+  return Boolean(
+    (codeInfo.bareNum && bpBare === codeInfo.bareNum) ||
+    (codeInfo.bareNumNoZero && bpBareNoZero === codeInfo.bareNumNoZero)
+  );
+}
+
 function extractFilteredCardTraderPrices(items, card) {
   const getPrice = p => (p.price_cents ? p.price_cents / 100 : (p.price && p.price.cents ? p.price.cents / 100 : 0));
   const targetLang = getTargetLangCode(card.language);
-  const targetConds = getTargetConditions(card.condition);
   const is1st = (card.edition || '').toLowerCase().includes('1');
+  const targetRarity = cleanStr(card.rarity);
+  const nmToMpConds = ['Near Mint', 'Slightly Played', 'Moderately Played'];
+  const euLangs = ['en', 'it', 'de', 'fr', 'es'];
 
   const checkLang = (ph, langCode) => {
-      return (ph.yugioh_language === langCode || ph.mtg_language === langCode || ph.pokemon_language === langCode || ph.language === langCode);
+    return (ph.yugioh_language === langCode || ph.mtg_language === langCode || ph.pokemon_language === langCode || ph.language === langCode);
   };
+
+  const checkRarity = (p) => {
+    if (!targetRarity) return true;
+    const ph = p.properties_hash || {};
+    const prodRarity = cleanStr(ph.yugioh_rarity || ph.mtg_rarity || ph.pokemon_rarity || ph.rarity || '');
+    if (!prodRarity) return true; // Blueprint-scoped items without explicit properties_hash rarity
+    return prodRarity === targetRarity || prodRarity.includes(targetRarity) || targetRarity.includes(prodRarity);
+  };
+
+  const rarityItems = items.filter(checkRarity);
+  if (rarityItems.length === 0) {
+    return { prices: [], matchedCount: 0, totalCount: items.length, filterLevel: 'Nessuna offerta per rarità' };
+  }
 
   let matched = [];
   let filterLevel = '';
 
-  const tryMatch = (lang) => {
-    // Level 1: Lang + Condition + 1st Edition
-    if (lang && is1st) {
-      matched = items.filter(p => {
-        const ph = p.properties_hash || {};
-        return checkLang(ph, lang) && targetConds.includes(ph.condition) && ph.first_edition === true;
-      });
-      if (matched.length > 0) { filterLevel = lang.toUpperCase() + ' - ' + (card.condition || 'NM') + ' - 1 Edizione'; return true; }
-    }
-
-    // Level 2: Lang + Condition
-    if (lang) {
-      matched = items.filter(p => {
-        const ph = p.properties_hash || {};
-        return checkLang(ph, lang) && targetConds.includes(ph.condition);
-      });
-      if (matched.length > 0) { filterLevel = lang.toUpperCase() + ' - ' + (card.condition || 'NM'); return true; }
-    }
-
-    // Level 3: Lang Only
-    if (lang) {
-      matched = items.filter(p => {
-        const ph = p.properties_hash || {};
-        return checkLang(ph, lang);
-      });
-      if (matched.length > 0) { filterLevel = lang.toUpperCase() + ' (Tutte Condizioni)'; return true; }
-    }
-    return false;
-  };
-
-  let found = tryMatch(targetLang);
-  
-  if (!found && targetLang !== 'en') {
-      found = tryMatch('en');
-      if (found) {
-          filterLevel = '⚠️ Stima su EN: ' + filterLevel;
-      }
-  }
-
-  // Level 4: Global Condition
-  if (!found) {
-    matched = items.filter(p => {
+  // a) Rarity + target language + 1st Edition (NM -> MP)
+  if (targetLang) {
+    matched = rarityItems.filter(p => {
       const ph = p.properties_hash || {};
-      return targetConds.includes(ph.condition);
+      const edOk = !is1st || ph.first_edition === true;
+      return checkLang(ph, targetLang) && edOk && nmToMpConds.includes(ph.condition);
     });
-    if (matched.length > 0) { filterLevel = 'Globale - ' + (card.condition || 'NM'); }
+    if (matched.length > 0) {
+      filterLevel = `${targetLang.toUpperCase()} - ${card.rarity || 'Rarity'} - ${is1st ? '1st Ed' : 'Any Ed'} (NM-MP)`;
+    }
   }
 
-  // Level 5: Global All
+  // b) Fallback: Rarity + 1st Edition in any European language (EN, IT, DE, FR, ES)
+  if (matched.length === 0 && is1st) {
+    matched = rarityItems.filter(p => {
+      const ph = p.properties_hash || {};
+      const langVal = ph.yugioh_language || ph.mtg_language || ph.pokemon_language || ph.language || '';
+      return euLangs.includes(String(langVal).toLowerCase()) && ph.first_edition === true && nmToMpConds.includes(ph.condition);
+    });
+    if (matched.length === 0) {
+      matched = rarityItems.filter(p => {
+        const ph = p.properties_hash || {};
+        const langVal = ph.yugioh_language || ph.mtg_language || ph.pokemon_language || ph.language || '';
+        return euLangs.includes(String(langVal).toLowerCase()) && ph.first_edition === true;
+      });
+    }
+    if (matched.length > 0) {
+      filterLevel = `EU (EN/IT/DE/FR/ES) - ${card.rarity || 'Rarity'} - 1st Ed`;
+    }
+  }
+
+  // c) Fallback: Rarity + any edition/language (NM-MP first, then any condition)
   if (matched.length === 0) {
-    matched = items;
-    filterLevel = 'Globale (Tutti)';
+    matched = rarityItems.filter(p => {
+      const ph = p.properties_hash || {};
+      return nmToMpConds.includes(ph.condition);
+    });
+    if (matched.length > 0) {
+      filterLevel = `${card.rarity || 'Rarity'} - Tutte lingue/edizioni (NM-MP)`;
+    }
+  }
+  if (matched.length === 0) {
+    matched = rarityItems;
+    filterLevel = `${card.rarity || 'Rarity'} - Globale (Tutte condizioni/edizioni)`;
   }
 
   const prices = matched.map(getPrice).filter(p => p > 0).sort((a, b) => a - b);
   return { prices, matchedCount: matched.length, totalCount: items.length, filterLevel };
 }
 
-// Find live CardTrader price for a single card (Filtered by Language, Condition & Edition)
+// Find live CardTrader price for a single card (Filtered by Rarity, Language, Condition & Edition)
 async function fetchCardTraderPrice(card) {
   // Ultra-fast exact lookup if blueprintId is available
   if (card.blueprintId) {
@@ -507,42 +571,92 @@ async function fetchCardTraderPrice(card) {
   }
 
   const targetRarity = cleanStr(card.rarity);
-  let matchedBp = blueprints.find(b => cleanStr(b.name) === cardCleanName && cleanStr(b.version) === targetRarity);
-  
-  if (!matchedBp) {
-    matchedBp = blueprints.find(b => cleanStr(b.name) === cardCleanName && targetRarity.includes(cleanStr(b.version)));
+  const codeInfo = buildNormalizedCodeCandidates(card.code, exp.code);
+  const getBpRarity = (b) => cleanStr(b.version || b.fixed_properties?.yugioh_rarity || b.fixed_properties?.rarity || '');
+  const isRarityExact = (b) => targetRarity && getBpRarity(b) === targetRarity;
+  const isRarityPartial = (b) => {
+    const r = getBpRarity(b);
+    return targetRarity && r && (r.includes(targetRarity) || targetRarity.includes(r));
+  };
+
+  let matchedBp =
+    blueprints.find(b => blueprintMatchesCode(b, codeInfo) && isRarityExact(b)) ||
+    blueprints.find(b => cleanStr(b.name) === cardCleanName && isRarityExact(b)) ||
+    blueprints.find(b => blueprintMatchesCode(b, codeInfo) && isRarityPartial(b)) ||
+    blueprints.find(b => cleanStr(b.name) === cardCleanName && isRarityPartial(b));
+
+  if (!matchedBp && !targetRarity) {
+    matchedBp =
+      blueprints.find(b => blueprintMatchesCode(b, codeInfo)) ||
+      blueprints.find(b => cleanStr(b.name) === cardCleanName) ||
+      blueprints.find(b => cleanStr(b.name).includes(cardCleanName) || cardCleanName.includes(cleanStr(b.name)));
   }
-  if (!matchedBp) {
-    matchedBp = blueprints.find(b => cleanStr(b.name) === cardCleanName);
-  }
-  if (!matchedBp) {
-    matchedBp = blueprints.find(b => cleanStr(b.name).includes(cardCleanName) || cardCleanName.includes(cleanStr(b.name)));
+
+  if (!matchedBp && targetRarity) {
+    // Fallback solo se il blueprint su CardTrader non espone alcuna rarità (version vuota)
+    matchedBp =
+      blueprints.find(b => blueprintMatchesCode(b, codeInfo) && !getBpRarity(b)) ||
+      blueprints.find(b => cleanStr(b.name) === cardCleanName && !getBpRarity(b));
   }
 
   if (!matchedBp) {
-    return { success: false, reason: `Blueprint "${card.englishName || card.name}" non trovato in ${exp.name}` };
+    return { success: false, reason: `Blueprint "${card.englishName || card.name}" (${card.code || ''}) non trovato in ${exp.name}` };
   }
 
   const productsMap = await fetchCardTrader(`/api/v2/marketplace/products?blueprint_id=${matchedBp.id}`);
-  const items = (productsMap && productsMap[matchedBp.id]) || [];
+  const items = (productsMap && (Array.isArray(productsMap) ? productsMap : productsMap[matchedBp.id])) || [];
+
+  const bpFallbackPrice = Number(
+    ((matchedBp.price_cents || matchedBp.trend_price_cents || 0) / 100) ||
+    matchedBp.market_price ||
+    0
+  );
 
   if (items.length === 0) {
+    if (bpFallbackPrice > 0) {
+      return {
+        success: true,
+        blueprintId: matchedBp.id,
+        blueprintName: matchedBp.name,
+        blueprintVersion: matchedBp.version,
+        expansionName: exp.name,
+        minPrice: Number(bpFallbackPrice.toFixed(2)),
+        trendPrice: Number(bpFallbackPrice.toFixed(2)),
+        listingsCount: 0,
+        filterLevel: `${card.rarity || 'Rarity'} - Blueprint trend`,
+        note: "Prezzo stimato da blueprint CardTrader (0 inserzioni attive)"
+      };
+    }
     return {
       success: true,
       blueprintId: matchedBp.id,
       blueprintName: matchedBp.name,
       expansionName: exp.name,
-      minPrice: Number(card.ctMin) || 0,
-      trendPrice: Number(card.ctTrend) || 0,
+      minPrice: 0,
+      trendPrice: 0,
       listingsCount: 0,
-      note: "Nessuna inserzione attiva al momento su CardTrader (mantenuti prezzi correnti)"
+      note: "Nessuna inserzione attiva al momento su CardTrader"
     };
   }
 
   const { prices, matchedCount, totalCount, filterLevel } = extractFilteredCardTraderPrices(items, card);
 
   if (prices.length === 0) {
-    return { success: false, reason: "Nessun prezzo valido trovato tra le inserzioni" };
+    if (bpFallbackPrice > 0) {
+      return {
+        success: true,
+        blueprintId: matchedBp.id,
+        blueprintName: matchedBp.name,
+        blueprintVersion: matchedBp.version,
+        expansionName: exp.name,
+        minPrice: Number(bpFallbackPrice.toFixed(2)),
+        trendPrice: Number(bpFallbackPrice.toFixed(2)),
+        listingsCount: totalCount,
+        matchedListingsCount: 0,
+        filterLevel: `${card.rarity || 'Rarity'} - Blueprint trend`
+      };
+    }
+    return { success: false, reason: "Nessun prezzo valido trovato tra le inserzioni per la rarità richiesta" };
   }
 
   const minPrice = prices[0];

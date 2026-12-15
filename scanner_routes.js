@@ -143,15 +143,24 @@ function httpsGetJson(url, headers = {}, timeoutMs = 8000) {
 }
 
 function normalizeYgoSetCodeToEn(rawQuery) {
-  const m = /^([A-Z0-9]{2,6})-(IT|DE|FR|ES|SP|PT|EN)([A-Z]{0,2}\d{1,4})$/i.exec(String(rawQuery || '').trim());
+  const m = /^([A-Z0-9]{2,6})-(IT|DE|FR|ES|SP|PT|EN)?([A-Z]{0,2}\d{1,4})$/i.exec(String(rawQuery || '').trim());
   if (!m) return null;
+  const setCode = m[1].toUpperCase();
+  const langPart = m[2] ? m[2].toUpperCase() : '';
+  const collectorNumber = m[3].toUpperCase();
   return {
-    setCode: m[1].toUpperCase(),
-    langPart: m[2].toUpperCase(),
-    collectorNumber: m[3].toUpperCase(),
-    originalCode: `${m[1].toUpperCase()}-${m[2].toUpperCase()}${m[3].toUpperCase()}`,
-    normalizedEnCode: `${m[1].toUpperCase()}-EN${m[3].toUpperCase()}`
+    setCode,
+    langPart,
+    collectorNumber,
+    originalCode: `${setCode}-${langPart}${collectorNumber}`,
+    noLangCode: `${setCode}-${collectorNumber}`,
+    normalizedEnCode: `${setCode}-EN${collectorNumber}`
   };
+}
+
+function isCommonYgoRarity(rarity) {
+  const r = String(rarity || '').trim().toLowerCase();
+  return !r || r === 'common' || r === 'short print' || r === 'super short print';
 }
 
 function searchLocalCatalogStore(store, gameId, query, limit = 25) {
@@ -748,7 +757,10 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
         ctMin: variant?.priceCache?.ctMin || 0,
         ctTrend: variant?.priceCache?.ctTrend || 0
       });
-      if (ctRes?.success && Number(ctRes.listingsCount) > 0) {
+      if (
+        ctRes?.success &&
+        (Number(ctRes.listingsCount) > 0 || Number(ctRes.trendPrice) > 0 || Number(ctRes.minPrice) > 0)
+      ) {
         if (Number(ctRes.minPrice) > 0) result.ctMin = Number(ctRes.minPrice);
         if (Number(ctRes.trendPrice) > 0) result.ctTrend = Number(ctRes.trendPrice);
         if (ctRes.blueprintId) result.blueprintId = ctRes.blueprintId;
@@ -790,11 +802,12 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
           sets.find((s) => String(s.set_code || '').toUpperCase() === targetCode) ||
           sets.find((s) => targetRarity && String(s.set_rarity || '').toLowerCase() === targetRarity);
         const setPriceEur = exactMatch && Number(exactMatch.set_price) > 0 ? Number((Number(exactMatch.set_price) * 0.92).toFixed(2)) : 0;
-        const cmFloor = Number(ygoCard.card_prices?.[0]?.cardmarket_price) || 0;
+        // Vietato usare cardmarket_price globale (prezzo Common minimo) per carte di rarità superiore a Common
+        const cmFloor = isCommonYgoRarity(rarity) ? (Number(ygoCard.card_prices?.[0]?.cardmarket_price) || 0) : 0;
         const chosenCm = setPriceEur > 0 ? setPriceEur : cmFloor;
         if (chosenCm > 0) {
           result.cmTrend = chosenCm;
-          if (cmFloor > 0) result.cmMin = cmFloor;
+          result.cmMin = setPriceEur > 0 ? Number((setPriceEur * 0.9).toFixed(2)) : cmFloor;
           result.source = result.source ? `${result.source}+ygoprodeck` : 'ygoprodeck';
         }
       }
@@ -941,13 +954,18 @@ async function handleScannerRequest(req, res, ctx) {
       const deadlineMs = Date.now() + 18000;
 
       const invItems = store.getEnrichedInventory(gameId);
+      const isManualProtected = (it, variant) =>
+        it?.priceSource === 'manual' ||
+        it?.prices?.priceSource === 'manual' ||
+        variant?.priceCache?.priceSource === 'manual';
+
       const seenVariants = new Set();
       const candidates = [];
       for (const it of invItems) {
         if (!it.variantId || seenVariants.has(it.variantId)) continue;
         seenVariants.add(it.variantId);
         const variant = store.data.variants[it.variantId];
-        if (!variant) continue;
+        if (!variant || isManualProtected(it, variant)) continue;
         const expired = !variant.priceCache?.ttlExpiresAt || variant.priceCache.ttlExpiresAt <= Date.now();
         const hasNoPrice = getEffectiveItemUnitPrice(it) <= 0;
         if (force || expired || hasNoPrice) {
@@ -956,7 +974,10 @@ async function handleScannerRequest(req, res, ctx) {
       }
 
       const toProcess = (candidates.length > 0 ? candidates : invItems
-        .filter((it) => it.variantId && store.data.variants[it.variantId])
+        .filter((it) => {
+          const v = it.variantId && store.data.variants[it.variantId];
+          return Boolean(v) && !isManualProtected(it, v);
+        })
         .reduce((acc, it) => {
           if (!acc.some((x) => x.it.variantId === it.variantId)) {
             acc.push({ it, variant: store.data.variants[it.variantId] });
@@ -971,6 +992,7 @@ async function handleScannerRequest(req, res, ctx) {
 
       for (const { it, variant } of toProcess) {
         if (Date.now() > deadlineMs) break;
+        if (isManualProtected(it, variant)) continue;
         const concept = store.data.concepts[variant.conceptId] || {};
         const slot = store.data.expansionSlots[variant.slotId] || {};
         try {
@@ -1760,7 +1782,10 @@ async function handleScannerRequest(req, res, ctx) {
         newLanguage = null,
         newCode = null,
         updateRarity = false,
-        newRarity = null
+        newRarity = null,
+        updatePrice = false,
+        manualPrice = null,
+        priceSource = null
       } = payload;
 
       if (!variantId && !inventoryId && !id && !key && !name && !cardId) {
@@ -1835,6 +1860,89 @@ async function handleScannerRequest(req, res, ctx) {
         // c) Match rilassato per (gameId + setCode + rarity) + (cardId || name) ignorando language ed edition
         return cardsList.findIndex((c) => matchesCard(c, { strictLangEdition: false }));
       };
+
+      // Aggiornamento manuale prezzo protetto (priceSource: 'manual')
+      if (updatePrice && manualPrice !== undefined && manualPrice !== null) {
+        const parsedManualPrice = Number(String(manualPrice).replace(',', '.'));
+        if (!Number.isFinite(parsedManualPrice) || parsedManualPrice < 0) {
+          sendJson(res, 400, { success: false, error: 'Prezzo manuale non valido' });
+          return true;
+        }
+        const finalPrice = Number(parsedManualPrice.toFixed(2));
+        const finalSource = priceSource || 'manual';
+        const nowIso = new Date().toISOString();
+
+        const existingInv = store.findInventoryItem({
+          inventoryId,
+          id,
+          key,
+          variantId,
+          cardId,
+          name,
+          setCode: setCode || code,
+          rarity,
+          edition,
+          language,
+          gameId
+        });
+
+        if (existingInv) {
+          existingInv.price = finalPrice;
+          existingInv.priceSource = finalSource;
+          existingInv.updatedAt = nowIso;
+          if (store._dirty?.inventory) {
+            store._dirty.inventory.add(existingInv.inventoryId);
+          }
+
+          const catVariant = store.data.variants[existingInv.variantId];
+          if (catVariant) {
+            catVariant.priceCache = {
+              ...(catVariant.priceCache || {}),
+              marketAvgEur: finalPrice,
+              priceSource: finalSource,
+              updatedAt: nowIso,
+              ttlExpiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000
+            };
+            if (store._dirty?.variants) {
+              store._dirty.variants.add(catVariant.variantId);
+            }
+          }
+          await store.save();
+          await store.flushSave();
+        }
+
+        // Sincronizza sempre su Turso legacy portfolio (tabella cards)
+        let tursoSynced = true;
+        let tursoError = null;
+        if (ctx.getStoredPortfolio && ctx.saveAllStores) {
+          const current = ctx.getStoredPortfolio();
+          const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
+          const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
+          const matchIdx = findLegacyCardIndex(cards);
+          if (matchIdx >= 0) {
+            cards[matchIdx] = {
+              ...cards[matchIdx],
+              price: finalPrice,
+              priceSource: finalSource,
+              updatedAt: nowIso
+            };
+            const saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'), {
+              forceReplace: true
+            });
+            tursoSynced = saved?.tursoSynced !== false;
+            tursoError = saved?.tursoError || null;
+          }
+        }
+
+        sendJson(res, 200, {
+          success: true,
+          price: finalPrice,
+          priceSource: finalSource,
+          tursoSynced,
+          ...(tursoError ? { tursoError } : {})
+        });
+        return true;
+      }
 
       // Cambio lingua/codice set per carte già salvate
       if (updateLanguage && newLanguage) {

@@ -908,8 +908,10 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       for (const cs of targetSets.slice(0, 12)) {
         const parsedCs = mod.expansionPolicy.parseSetCode(cs.set_code || '');
         const localizedCode = `${parsedCs.setCode}-${langIso.toUpperCase()}${parsedCs.collectorNumber}`;
+        const rarityStr = String(cs.set_rarity || 'Rare').trim();
+        const isCommonRarity = /^(common|short print|super short print)$/i.test(rarityStr);
         const setUsd = Number(cs.set_price) || 0;
-        const eurEst = setUsd > 0 ? Number((setUsd * 0.92).toFixed(2)) : baseCmPrice;
+        const eurEst = setUsd > 0 ? Number((setUsd * 0.92).toFixed(2)) : (isCommonRarity ? baseCmPrice : 0);
 
         catalogStore.upsertCatalogChain({
           game: 'yugioh',
