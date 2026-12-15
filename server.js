@@ -8,7 +8,7 @@ const path = require('path');
 const crypto = require('crypto');
 const dbClient = require('./db/client');
 const metaDeckRepository = require('./tcg_architecture/meta_deck_repository');
-const { handleScannerRequest, getLanIpAddresses, hydrateGeminiKeyFromDb } = require('./scanner_routes');
+const { handleScannerRequest, getLanIpAddresses, hydrateGeminiKeyFromDb, getStore: getScannerStore } = require('./scanner_routes');
 
 const PORT = process.env.PORT || 3000;
 const ROOT_DIR = __dirname;
@@ -684,16 +684,22 @@ async function loadStateFromTurso() {
 
     // Lettura da Turso riuscita, ma DB cloud vuoto (0 carte)
     tursoBootHydrated = true;
-    if (fromDb && tursoWants.length > 0) {
+    let explicitlyEmpty = false;
+    try {
+      const resetFlag = await dbClient.getKv('portfolio_explicitly_empty');
+      explicitlyEmpty = Boolean(resetFlag && resetFlag.empty === true);
+    } catch (_) {}
+
+    if (fromDb && (tursoWants.length > 0 || explicitlyEmpty || Number(fromDb.version) > 0)) {
       tursoWants.forEach(w => { if (!w.updatedAt) w.updatedAt = isoNow; });
       portfolioCache = {
         cards: [],
         wants: tursoWants,
-        version: Number(fromDb.version) || Date.now(),
+        version: Number(fromDb.version) || 1,
         lastUpdated: fromDb.lastUpdated || new Date().toLocaleString("it-IT"),
         lastUpdatedIso: fromDb.lastUpdatedIso || isoNow
       };
-      console.log('[Turso Boot] Turso vuoto sulle carte (0 carte), caricati solo wants da Turso.');
+      console.log('[Turso Boot] DB vuoto o svuotato esplicitamente (0 carte): nessun seed iniziale ricaricato.');
       return portfolioCache;
     }
   } catch (e) {
@@ -1574,6 +1580,7 @@ const server = http.createServer(async (req, res) => {
   // ==========================================
   const isProtectedApi = (req.url.startsWith('/api/save') ||
                           req.url.startsWith('/api/cardtrader') ||
+                          req.url === '/api/reset-all' ||
                           (req.url.startsWith('/api/portfolio') && req.method === 'POST'));
 
   if (isProtectedApi && authConfig.enabled) {
@@ -2156,6 +2163,103 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  // API: Atomic Full Reset (Inventory, Wants, Set & Binder, Meta & Gap)
+  if (reqPath === '/api/reset-all' && req.method === 'POST') {
+    try {
+      const resetAt = Date.now();
+      const nowIso = new Date(resetAt).toISOString();
+      const nowIt = new Date(resetAt).toLocaleString("it-IT");
+      const nextVersion = Math.max((Number(portfolioCache?.version) || 0) + 1, resetAt);
+
+      const emptyPortfolio = {
+        cards: [],
+        wants: [],
+        version: nextVersion,
+        lastUpdated: nowIt,
+        lastUpdatedIso: nowIso
+      };
+
+      // 1. Persist empty state to Turso / SQLite first (fail with 500 if Turso write fails)
+      await dbClient.savePortfolio(emptyPortfolio, { replace: true });
+      await dbClient.clearFourLevelStore();
+      await dbClient.setKv('portfolio_explicitly_empty', { empty: true, resetAt });
+
+      // Remove cached Meta & Gap / Binder / Set entries in app_kv while preserving auth & API keys
+      try {
+        const client = dbClient.getClient();
+        await client.execute(
+          "DELETE FROM app_kv WHERE key LIKE 'meta_%' OR key LIKE 'ranking_%' OR key LIKE 'binder_%' OR key LIKE 'set_%'"
+        );
+      } catch (kvErr) {
+        console.warn('[Reset All] Pulizia chiavi cache app_kv parziale:', kvErr.message);
+      }
+
+      // 2. Clear in-memory portfolio cache
+      portfolioCache = emptyPortfolio;
+      tursoBootHydrated = true;
+
+      // 3. Clear in-memory 4-level Set & Binder store
+      try {
+        const scannerStore = await getScannerStore({
+          ROOT_DIR,
+          getStoredPortfolio,
+          saveAllStores
+        });
+        if (scannerStore && scannerStore.data) {
+          scannerStore.data.version = 1;
+          scannerStore.data.legacySyncedAtMs = resetAt;
+          scannerStore.data.legacyLastUpdated = nowIt;
+          scannerStore.data.legacyLastUpdatedIso = nowIso;
+          scannerStore.data.concepts = {};
+          scannerStore.data.sets = {};
+          scannerStore.data.expansionSlots = {};
+          scannerStore.data.variants = {};
+          scannerStore.data.inventory = {};
+          scannerStore.data.expansionProgress = {};
+          if (typeof scannerStore._createEmptyDirty === 'function') {
+            scannerStore._dirty = scannerStore._createEmptyDirty();
+          }
+          scannerStore.loaded = true;
+        }
+      } catch (storeErr) {
+        console.warn('[Reset All] Errore pulizia store 4-livelli in memoria:', storeErr.message);
+      }
+
+      // 4. Clear in-memory Meta & Gap caches
+      try {
+        if (typeof metaDeckRepository.invalidateRankingCache === 'function') {
+          metaDeckRepository.invalidateRankingCache();
+        }
+        const repo = metaDeckRepository.defaultRepository;
+        if (repo) {
+          if (repo.rankingCache && typeof repo.rankingCache.clear === 'function') repo.rankingCache.clear();
+          if (repo.archetypeCatalogCache && typeof repo.archetypeCatalogCache.clear === 'function') repo.archetypeCatalogCache.clear();
+          if (repo.cardMetadataByPasscode && typeof repo.cardMetadataByPasscode.clear === 'function') repo.cardMetadataByPasscode.clear();
+          if (repo.cardMetadataByName && typeof repo.cardMetadataByName.clear === 'function') repo.cardMetadataByName.clear();
+          if (repo.cache && typeof repo.cache.clear === 'function') {
+            repo.cache.clear();
+          } else if (repo.cache && typeof repo.cache === 'object') {
+            repo.cache = {};
+          }
+        }
+      } catch (metaErr) {
+        console.warn('[Reset All] Errore pulizia cache Meta & Gap in memoria:', metaErr.message);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, resetAt }));
+    } catch (err) {
+      console.error('[Reset All] Errore critico durante reset completo su Turso:', err);
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        ok: false,
+        success: false,
+        error: err.message || 'Errore durante il reset completo su Turso'
+      }));
     }
     return;
   }

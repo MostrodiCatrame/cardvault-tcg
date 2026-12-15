@@ -673,6 +673,27 @@ async function saveFourLevelDelta(data, dirty) {
   }
 }
 
+async function clearFourLevelStore() {
+  await initDb();
+  const client = getClient();
+  const nowIso = new Date().toISOString();
+  const nowIt = new Date().toLocaleString('it-IT');
+  await batchExecute([
+    { sql: 'DELETE FROM inventory', args: [] },
+    { sql: 'DELETE FROM expansion_progress', args: [] },
+    { sql: 'DELETE FROM variants', args: [] },
+    { sql: 'DELETE FROM expansion_slots', args: [] },
+    { sql: 'DELETE FROM sets', args: [] },
+    { sql: 'DELETE FROM concepts', args: [] }
+  ], 50);
+  await setKv('four_level_meta', {
+    version: Date.now(),
+    legacySyncedAtMs: Date.now(),
+    legacyLastUpdated: nowIt,
+    legacyLastUpdatedIso: nowIso
+  });
+}
+
 async function getTableCounts() {
   const client = getClient();
   const tables = [
@@ -711,5 +732,6 @@ module.exports = {
   loadFourLevelStore,
   saveFourLevelStore,
   saveFourLevelDelta,
+  clearFourLevelStore,
   getTableCounts
 };
