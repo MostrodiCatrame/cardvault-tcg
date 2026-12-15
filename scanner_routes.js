@@ -1372,6 +1372,7 @@ async function handleScannerRequest(req, res, ctx) {
       const {
         inventoryId,
         id,
+        key,
         variantId,
         cardId,
         name,
@@ -1380,19 +1381,155 @@ async function handleScannerRequest(req, res, ctx) {
         rarity,
         edition,
         language = 'Italiano (ITA)',
-        deltaQty = 1,
-        roiSignature = null
+        gameId = 'yugioh',
+        expansion = '',
+        imageUrl = '',
+        imageUrlLarge = '',
+        deltaQty,
+        delta,
+        roiSignature = null,
+        updateLanguage = false,
+        newLanguage = null,
+        newCode = null
       } = payload;
 
-      if (!variantId && !inventoryId && !id && !name && !cardId) {
+      if (!variantId && !inventoryId && !id && !key && !name && !cardId) {
         sendJson(res, 400, { success: false, error: 'Identificativo carta o variantId mancante' });
         return true;
       }
 
-      const numDelta = Number(deltaQty) || 0;
+      const rawDelta = deltaQty !== undefined ? deltaQty : (delta !== undefined ? delta : 1);
+      const numDelta = Number(rawDelta) || 0;
+      const norm = (v) => String(v || '').trim().toLowerCase();
+      const normGame = (g) => {
+        const n = norm(g);
+        return !n || n === 'ygo' ? 'yugioh' : n;
+      };
+
+      const findLegacyCardIndex = (cardsList) => {
+        const targetId = inventoryId || id || key;
+        const targetGame = gameId ? normGame(gameId) : '';
+        const targetSet = norm(setCode || code);
+        const targetRarity = norm(rarity);
+        const targetEdition = norm(edition);
+        const targetLang = norm(language);
+        const targetCardId = norm(cardId);
+        const targetName = norm(name);
+
+        // a) Match esatto per id / inventoryId / key / variantId
+        if (targetId) {
+          const byId = cardsList.findIndex(
+            (c) => String(c.id) === String(targetId) || c.inventoryId === targetId || c.key === targetId
+          );
+          if (byId >= 0) return byId;
+        }
+        if (variantId) {
+          const byVarLang = cardsList.findIndex(
+            (c) => c.variantId === variantId && (!targetLang || norm(c.language) === targetLang)
+          );
+          if (byVarLang >= 0) return byVarLang;
+          const byVar = cardsList.findIndex((c) => c.variantId === variantId);
+          if (byVar >= 0) return byVar;
+        }
+
+        if (!targetCardId && !targetName) return -1;
+
+        const matchesCard = (c, { strictLangEdition }) => {
+          if (targetGame) {
+            const cGame = normGame(c.gameId || c.game);
+            if (cGame && cGame !== targetGame) return false;
+          }
+          const cardMatch =
+            (targetCardId && (norm(c.cardId) === targetCardId || norm(c.conceptId) === targetCardId || norm(c.passcode) === targetCardId)) ||
+            (targetName && (norm(c.name) === targetName || norm(c.englishName) === targetName));
+          if (!cardMatch) return false;
+          if (targetSet) {
+            const cSet = norm(c.setCode || c.code);
+            if (cSet && cSet !== targetSet) return false;
+          }
+          if (targetRarity) {
+            const cRarity = norm(c.rarity);
+            if (cRarity && cRarity !== targetRarity) return false;
+          }
+          if (strictLangEdition) {
+            if (targetEdition && norm(c.edition) !== targetEdition) return false;
+            if (targetLang && norm(c.language) !== targetLang) return false;
+          }
+          return true;
+        };
+
+        // b) Match esatto per (gameId + setCode + rarity + edition + language) + (cardId || name)
+        const exactIdx = cardsList.findIndex((c) => matchesCard(c, { strictLangEdition: true }));
+        if (exactIdx >= 0) return exactIdx;
+
+        // c) Match rilassato per (gameId + setCode + rarity) + (cardId || name) ignorando language ed edition
+        return cardsList.findIndex((c) => matchesCard(c, { strictLangEdition: false }));
+      };
+
+      // Cambio lingua/codice set per carte già salvate
+      if (updateLanguage && newLanguage) {
+        const existingInv = store.findInventoryItem({
+          inventoryId,
+          id,
+          key,
+          variantId,
+          cardId,
+          name,
+          setCode: setCode || code,
+          rarity,
+          edition,
+          language,
+          gameId
+        });
+
+        let updatedInv = null;
+        if (existingInv) {
+          updatedInv = store.updateInventoryLanguage(existingInv, {
+            language: newLanguage,
+            code: newCode || code || setCode
+          });
+          await store.flushSave();
+        }
+
+        const current = ctx.getStoredPortfolio ? ctx.getStoredPortfolio() : { cards: [], wants: [] };
+        const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
+        const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
+        const matchIdx = findLegacyCardIndex(cards);
+        let updatedLegacy = null;
+        let saved = null;
+
+        if (matchIdx >= 0) {
+          const nextCodeVal = newCode || cards[matchIdx].code || cards[matchIdx].setCode;
+          updatedLegacy = {
+            ...cards[matchIdx],
+            language: newLanguage,
+            ...(nextCodeVal ? { code: nextCodeVal, setCode: nextCodeVal } : {}),
+            updatedAt: new Date().toISOString()
+          };
+          cards[matchIdx] = updatedLegacy;
+          saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'), {
+            forceReplace: true,
+            allowShrink: false
+          });
+        }
+
+        if (!updatedInv && !updatedLegacy) {
+          sendJson(res, 404, { success: false, error: 'Carta non trovata nell\'inventario utente' });
+          return true;
+        }
+
+        sendJson(res, 200, {
+          success: true,
+          tursoSynced: saved ? saved.tursoSynced !== false : true,
+          ...(saved?.tursoError ? { tursoError: saved.tursoError } : {}),
+          inventoryItem: updatedInv || updatedLegacy
+        });
+        return true;
+      }
+
       let variantObj = variantId ? store.data.variants[variantId] : null;
 
-      if (variantObj) {
+      if (variantObj && numDelta >= 0) {
         // Se l'utente ha cambiato l'edizione con il toggle 1-tap (es. da 1st Edition a Unlimited),
         // genera/allinea la variante corrispondente sullo stesso ExpansionSlot!
         let finalVariantId = variantId;
@@ -1461,17 +1598,19 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
-      // Fallback diretto sull'inventario utente: non bloccare se la variante non è nel seed a 4 livelli
+      // Ricerca progressiva tollerante sull'inventario utente (a: id/variantId/key, b: match esatto, c: match rilassato senza language/edition)
       const existingInv = store.findInventoryItem({
         inventoryId,
         id,
+        key,
         variantId,
         cardId,
         name,
         setCode: setCode || code,
         rarity,
         edition,
-        language
+        language,
+        gameId
       });
 
       if (existingInv) {
@@ -1488,16 +1627,16 @@ async function handleScannerRequest(req, res, ctx) {
           ctx,
           {
             ...catVariant,
-            gameId: existingInv.gameId || catVariant.gameId || 'yugioh',
+            gameId: existingInv.gameId || catVariant.gameId || gameId || 'yugioh',
             printedCode: catVariant.printedCode || existingInv.code || code || setCode || '',
             rarity: catVariant.rarity || existingInv.rarity || rarity || 'Common',
             finish: catVariant.finish || existingInv.finish || 'Standard',
             edition: catVariant.edition || existingInv.edition || edition || '1st Edition',
             name: concept.localizedNames?.it || concept.canonicalName || existingInv.name || name || '',
             englishName: concept.canonicalName || existingInv.englishName || name || '',
-            expansion: slot.setName || existingInv.expansion || '',
-            imageUrl: concept.imageUrl || existingInv.imageUrl || '',
-            imageUrlLarge: concept.imageUrlLarge || existingInv.imageUrlLarge || ''
+            expansion: slot.setName || existingInv.expansion || expansion || '',
+            imageUrl: concept.imageUrl || existingInv.imageUrl || imageUrl || '',
+            imageUrlLarge: concept.imageUrlLarge || existingInv.imageUrlLarge || imageUrlLarge || ''
           },
           existingInv.language || language,
           numDelta
@@ -1520,24 +1659,11 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
-      // Fallback finale su portfolio legacy (Turso cards table) se non ancora indicizzato in store.data.inventory
+      // Fallback su portfolio legacy (Turso cards table) con la stessa cascata a -> b -> c
       const current = ctx.getStoredPortfolio ? ctx.getStoredPortfolio() : { cards: [], wants: [] };
       const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
       const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
-      const norm = (v) => String(v || '').trim().toLowerCase();
-      const targetId = inventoryId || id;
-      const matchIdx = cards.findIndex((c) => {
-        if (targetId && (String(c.id) === String(targetId) || c.inventoryId === targetId)) return true;
-        if (variantId && c.variantId === variantId && (!language || norm(c.language) === norm(language))) return true;
-        const nameMatch = name && (norm(c.name) === norm(name) || norm(c.englishName) === norm(name));
-        if (!nameMatch) return false;
-        const setTarget = norm(setCode || code);
-        if (setTarget && norm(c.code) !== setTarget && norm(c.setCode) !== setTarget) return false;
-        if (rarity && norm(c.rarity) && norm(c.rarity) !== norm(rarity)) return false;
-        if (edition && norm(c.edition) && norm(c.edition) !== norm(edition)) return false;
-        if (language && norm(c.language) !== norm(language)) return false;
-        return true;
-      });
+      const matchIdx = findLegacyCardIndex(cards);
 
       if (matchIdx >= 0) {
         const nextQty = Math.max(0, (Number(cards[matchIdx].quantity) || 1) + numDelta);
@@ -1561,6 +1687,61 @@ async function handleScannerRequest(req, res, ctx) {
           tursoSynced: saved?.tursoSynced !== false,
           ...(saved?.tursoError ? { tursoError: saved.tursoError } : {}),
           inventoryItem: updatedItem
+        });
+        return true;
+      }
+
+      // Se ancora non esiste e delta > 0 con dati carta completi nel body, crea la voce in inventario
+      const resolvedCode = setCode || code || '';
+      if (numDelta > 0 && (name || cardId) && resolvedCode) {
+        const resolvedGame = normGame(gameId);
+        const up = store.upsertCatalogChain({
+          game: resolvedGame,
+          name: name || cardId,
+          englishName: name || cardId,
+          passcode: cardId || '',
+          expansion: expansion || '',
+          expansionCode: resolvedCode,
+          code: resolvedCode,
+          rarity: rarity || 'Common',
+          finish: 'Standard',
+          edition: edition || '1st Edition',
+          language,
+          imageUrl: imageUrl || '',
+          imageUrlLarge: imageUrlLarge || ''
+        });
+        const createdVariant = up.variant;
+        const commitRes = store.addOrUpdateInventory({
+          variantId: createdVariant.variantId,
+          language,
+          deltaQty: numDelta,
+          roiSignature
+        });
+        await store.flushSave();
+
+        const concept = store.data.concepts[createdVariant.conceptId] || {};
+        const slot = store.data.expansionSlots[createdVariant.slotId] || {};
+        const legacySync = await syncVariantToLegacyStores(
+          ctx,
+          {
+            ...createdVariant,
+            name: concept.localizedNames?.it || concept.canonicalName || name,
+            englishName: concept.canonicalName || name,
+            expansion: slot.setName || expansion || '',
+            imageUrl: concept.imageUrl || imageUrl || '',
+            imageUrlLarge: concept.imageUrlLarge || imageUrlLarge || ''
+          },
+          language,
+          numDelta
+        );
+
+        metaDeckRepository.invalidateRankingCache(resolvedGame);
+        sendJson(res, 200, {
+          success: true,
+          created: true,
+          tursoSynced: legacySync.tursoSynced,
+          ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
+          ...commitRes
         });
         return true;
       }

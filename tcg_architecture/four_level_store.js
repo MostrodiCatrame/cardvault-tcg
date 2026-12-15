@@ -458,23 +458,33 @@ class FourLevelCatalogStore {
   findInventoryItem({
     inventoryId = null,
     id = null,
+    key = null,
     variantId = null,
     cardId = null,
     name = null,
     setCode = null,
     rarity = null,
     edition = null,
-    language = null
+    language = null,
+    gameId = null
   } = {}) {
     const norm = (v) => String(v || '').trim().toLowerCase();
-    const targetId = inventoryId || id;
+    const normGame = (g) => {
+      const n = norm(g);
+      return !n || n === 'ygo' ? 'yugioh' : n;
+    };
+
+    // a) Match esatto per id / inventoryId / key / variantId
+    const targetId = inventoryId || id || key;
     if (targetId && this.data.inventory[targetId]) {
       return this.data.inventory[targetId];
     }
 
     const items = Object.values(this.data.inventory || {});
     if (targetId) {
-      const byId = items.find((inv) => inv.inventoryId === targetId || inv.id === targetId);
+      const byId = items.find(
+        (inv) => inv.inventoryId === targetId || inv.id === targetId || inv.key === targetId
+      );
       if (byId) return byId;
     }
 
@@ -497,41 +507,90 @@ class FourLevelCatalogStore {
     const targetRarity = norm(rarity);
     const targetEdition = norm(edition);
     const targetLang = norm(language);
+    const targetGame = gameId ? normGame(gameId) : '';
 
     if (!targetCardId && !targetName) return null;
 
-    return (
-      items.find((inv) => {
-        const variant = this.data.variants[inv.variantId] || {};
-        const slot = this.data.expansionSlots[inv.slotId] || {};
-        const concept = this.data.concepts[inv.conceptId] || {};
+    const matchesItem = (inv, { strictLangEdition }) => {
+      const variant = this.data.variants[inv.variantId] || {};
+      const slot = this.data.expansionSlots[inv.slotId] || {};
+      const concept = this.data.concepts[inv.conceptId] || {};
 
-        const cardMatch = targetCardId
-          ? norm(inv.conceptId) === targetCardId ||
+      if (targetGame) {
+        const itemGame = normGame(inv.gameId || variant.gameId || concept.gameId);
+        if (itemGame && itemGame !== targetGame) return false;
+      }
+
+      const cardMatch =
+        (targetCardId &&
+          (norm(inv.conceptId) === targetCardId ||
             norm(inv.cardId) === targetCardId ||
-            norm(concept.passcode) === targetCardId
-          : norm(inv.name) === targetName ||
+            norm(concept.passcode) === targetCardId)) ||
+        (targetName &&
+          (norm(inv.name) === targetName ||
+            norm(inv.englishName) === targetName ||
             norm(concept.localizedNames?.it) === targetName ||
-            norm(concept.canonicalName) === targetName;
-        if (!cardMatch) return false;
+            norm(concept.canonicalName) === targetName));
+      if (!cardMatch) return false;
 
-        if (targetSet) {
-          const itemSet = norm(inv.setCode || slot.setCode || variant.printedCode || inv.code);
-          if (itemSet && itemSet !== targetSet) return false;
-        }
-        if (targetRarity) {
-          const itemRarity = norm(inv.rarity || variant.rarity);
-          if (itemRarity && itemRarity !== targetRarity) return false;
-        }
+      if (targetSet) {
+        const itemSet = norm(inv.setCode || slot.setCode || variant.printedCode || inv.code);
+        if (itemSet && itemSet !== targetSet) return false;
+      }
+      if (targetRarity) {
+        const itemRarity = norm(inv.rarity || variant.rarity);
+        if (itemRarity && itemRarity !== targetRarity) return false;
+      }
+
+      if (strictLangEdition) {
         if (targetEdition) {
           const itemEdition = norm(inv.edition || variant.edition);
-          if (itemEdition && itemEdition !== targetEdition) return false;
+          if (itemEdition !== targetEdition) return false;
         }
         if (targetLang && norm(inv.language) !== targetLang) return false;
+      }
 
-        return true;
-      }) || null
-    );
+      return true;
+    };
+
+    // b) Match esatto per (gameId + setCode + rarity + edition + language) + (cardId || name)
+    const exactMetaMatch = items.find((inv) => matchesItem(inv, { strictLangEdition: true }));
+    if (exactMetaMatch) return exactMetaMatch;
+
+    // c) Match rilassato per (gameId + setCode + rarity) + (cardId || name) ignorando language ed edition
+    return items.find((inv) => matchesItem(inv, { strictLangEdition: false })) || null;
+  }
+
+  /**
+   * Aggiorna lingua e codice set di una voce esistente in UserInventory.
+   */
+  updateInventoryLanguage(existingInv, { language, code = null } = {}) {
+    if (!existingInv || !language) return null;
+    const oldInvId = existingInv.inventoryId;
+    const newInvId = existingInv.variantId ? `${existingInv.variantId}__${slugify(language)}` : oldInvId;
+    const nextCode = code || existingInv.code;
+    const nextSetCode = code || existingInv.setCode;
+
+    if (newInvId !== oldInvId && oldInvId) {
+      delete this.data.inventory[oldInvId];
+      this._dirty.deletedInventory.add(oldInvId);
+      this._dirty.inventory.delete(oldInvId);
+    }
+
+    const updated = {
+      ...existingInv,
+      inventoryId: newInvId,
+      language,
+      ...(nextCode ? { code: nextCode } : {}),
+      ...(nextSetCode ? { setCode: nextSetCode } : {}),
+      updatedAt: new Date().toISOString()
+    };
+
+    this.data.inventory[newInvId] = updated;
+    this._dirty.inventory.add(newInvId);
+    this._dirty.deletedInventory.delete(newInvId);
+    this.save();
+    return updated;
   }
 
   /**
