@@ -741,7 +741,7 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
   }
 }
 
-const PRICING_LOGIC_VERSION = 2;
+const PRICING_LOGIC_VERSION = 3;
 
 function fallbackCanonicalizeYgoRarity(str) {
   const raw = String(str || '').trim().toLowerCase();
@@ -825,6 +825,9 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
     ctMatchedCount: 0,
     ebTrend: 0,
     blueprintId: null,
+    blueprintNum: '',
+    blueprintTitle: '',
+    bpDebug: null,
     source: null
   };
   const engName = String(concept?.canonicalName || concept?.localizedNames?.it || '').trim();
@@ -841,6 +844,8 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
       const ctRes = await ctx.fetchCardTraderPrice({
         blueprintId: variant?.externalIds?.cardtraderBlueprintId || null,
         code: ygoNorm ? ygoNorm.normalizedEnCode : printedCode,
+        setCode: slot?.setCode || '',
+        artVariant: variant?.artVariant || '',
         englishName: engName,
         name: concept?.localizedNames?.it || engName,
         expansion: slot?.setName || '',
@@ -850,6 +855,14 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
         ctMin: variant?.priceCache?.ctMin || 0,
         ctTrend: variant?.priceCache?.ctTrend || 0
       });
+      if (ctRes) {
+        if (ctRes.blueprintId) result.blueprintId = ctRes.blueprintId;
+        if (ctRes.blueprintNum) result.blueprintNum = ctRes.blueprintNum;
+        if (ctRes.blueprintTitle) result.blueprintTitle = ctRes.blueprintTitle;
+        if (ctRes.filterLevel) result.ctFilterLevel = ctRes.filterLevel;
+        if (ctRes.matchedListingsCount !== undefined) result.ctMatchedCount = Number(ctRes.matchedListingsCount) || 0;
+        if (ctRes.bpDebug) result.bpDebug = ctRes.bpDebug;
+      }
       if (
         ctRes?.success &&
         (Number(ctRes.listingsCount) > 0 || Number(ctRes.trendPrice) > 0 || Number(ctRes.minPrice) > 0)
@@ -858,13 +871,11 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
         if (Number(ctRes.trendPrice) > 0) result.ctTrend = Number(ctRes.trendPrice);
         result.ctConfidence = ctRes.confidence || 'high';
         result.ctEditionMatched = ctRes.editionMatched !== false;
-        result.ctFilterLevel = ctRes.filterLevel || '';
-        result.ctMatchedCount = Number(ctRes.matchedListingsCount) || 0;
-        if (ctRes.blueprintId) result.blueprintId = ctRes.blueprintId;
         result.source = 'cardtrader';
       }
-    } catch (_) {
-      // Non blocca il fallback sugli altri provider
+    } catch (err) {
+      console.error(`[CT_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
+      result.bpDebug = { bpReason: 'api_error', error: err?.message || String(err) };
     }
   }
 
@@ -1057,6 +1068,12 @@ async function handleScannerRequest(req, res, ctx) {
       const gameId = normalizeCanonicalGameId(payload.gameId || parsedUrl.searchParams.get('gameId') || 'yugioh');
       const batchLimit = Math.min(25, Math.max(1, parseInt(payload.limit, 10) || 15));
       const force = Boolean(payload.force);
+      const queryStr = String(payload.query || '').trim().toLowerCase();
+      const targetCodes = Array.isArray(payload.codes)
+        ? new Set(payload.codes.map(c => String(c || '').trim().toUpperCase()).filter(Boolean))
+        : null;
+      const hasOffset = payload.offset !== undefined && payload.offset !== null && payload.offset !== '';
+      const offset = hasOffset ? Math.max(0, parseInt(payload.offset, 10) || 0) : 0;
       const deadlineMs = Date.now() + 18000;
 
       const invItems = store.getEnrichedInventory(gameId);
@@ -1065,42 +1082,84 @@ async function handleScannerRequest(req, res, ctx) {
         it?.prices?.priceSource === 'manual' ||
         variant?.priceCache?.priceSource === 'manual';
 
+      const matchesFilter = (it, variant) => {
+        const concept = store.data.concepts[variant.conceptId] || {};
+        const slot = store.data.expansionSlots[variant.slotId] || {};
+        const vCode = String(variant.printedCode || '').trim().toUpperCase();
+        if (targetCodes && targetCodes.size > 0 && !targetCodes.has(vCode)) {
+          return false;
+        }
+        if (queryStr) {
+          const haystacks = [
+            vCode,
+            String(slot.setCode || ''),
+            String(concept.localizedNames?.it || it.name || ''),
+            String(concept.canonicalName || it.englishName || '')
+          ].map(s => s.toLowerCase());
+          if (!haystacks.some(h => h.includes(queryStr))) {
+            return false;
+          }
+        }
+        return true;
+      };
+
       const seenVariants = new Set();
       const candidates = [];
+      const allNonManual = [];
+      let skippedManual = 0;
+
       for (const it of invItems) {
         if (!it.variantId || seenVariants.has(it.variantId)) continue;
         seenVariants.add(it.variantId);
         const variant = store.data.variants[it.variantId];
-        if (!variant || isManualProtected(it, variant)) continue;
+        if (!variant) continue;
+        if (!matchesFilter(it, variant)) continue;
+        if (isManualProtected(it, variant)) {
+          skippedManual++;
+          continue;
+        }
         const expired = !variant.priceCache?.ttlExpiresAt || variant.priceCache.ttlExpiresAt <= Date.now();
         const staleVersion = (Number(variant.priceCache?.pricingVersion) || 1) < PRICING_LOGIC_VERSION;
         const hasNoPrice = getEffectiveItemUnitPrice(it) <= 0;
+        const entry = { it, variant, staleVersion };
+        allNonManual.push(entry);
         if (force || staleVersion || expired || hasNoPrice) {
-          candidates.push({ it, variant, staleVersion });
+          candidates.push(entry);
         }
       }
 
-      const toProcess = (candidates.length > 0 ? candidates : invItems
-        .filter((it) => {
-          const v = it.variantId && store.data.variants[it.variantId];
-          return Boolean(v) && !isManualProtected(it, v);
-        })
-        .reduce((acc, it) => {
-          if (!acc.some((x) => x.it.variantId === it.variantId)) {
-            const v = store.data.variants[it.variantId];
-            acc.push({ it, variant: v, staleVersion: (Number(v.priceCache?.pricingVersion) || 1) < PRICING_LOGIC_VERSION });
-          }
-          return acc;
-        }, [])
-      ).slice(0, batchLimit);
+      const pool = candidates.length > 0 ? candidates : allNonManual;
+      if (!hasOffset) {
+        pool.sort((a, b) => {
+          const verA = Number(a.variant.priceCache?.pricingVersion) || 0;
+          const verB = Number(b.variant.priceCache?.pricingVersion) || 0;
+          if (verA !== verB) return verA - verB;
+          const tsA = Date.parse(a.variant.priceCache?.updatedAt || '') || 0;
+          const tsB = Date.parse(b.variant.priceCache?.updatedAt || '') || 0;
+          return tsA - tsB;
+        });
+      }
+
+      const toProcess = pool.slice(offset, offset + batchLimit);
 
       let updatedCount = 0;
       let failedCount = 0;
+      let processed = 0;
+      let stoppedByBudget = false;
+      const processedCodes = [];
       const legacyToSync = [];
 
       for (const { it, variant, staleVersion } of toProcess) {
-        if (Date.now() > deadlineMs) break;
-        if (isManualProtected(it, variant)) continue;
+        if (Date.now() > deadlineMs) {
+          stoppedByBudget = true;
+          break;
+        }
+        if (isManualProtected(it, variant)) {
+          skippedManual++;
+          continue;
+        }
+        processed++;
+        processedCodes.push(variant.printedCode || '');
         const concept = store.data.concepts[variant.conceptId] || {};
         const slot = store.data.expansionSlots[variant.slotId] || {};
         const isResetMode = force || staleVersion;
@@ -1128,8 +1187,11 @@ async function handleScannerRequest(req, res, ctx) {
             ebTrend: nextEbTrend
           });
 
+          const bpDebugStr = (live.bpDebug && (!live.blueprintId || (live.ctMatchedCount || 0) === 0))
+            ? ` bpDebug=${JSON.stringify(live.bpDebug)}`
+            : '';
           console.log(
-            `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" filter="${live.ctFilterLevel || '-'}" matched=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} final=${nextMarketAvg} bp=${live.blueprintId || 'none'}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
+            `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
           );
 
           if (live.source || isResetMode) {
@@ -1172,11 +1234,17 @@ async function handleScannerRequest(req, res, ctx) {
           } else {
             failedCount++;
           }
-        } catch (_) {
+        } catch (err) {
+          console.error(`[CT_ERROR] code=${variant.printedCode || ''} msg=${err?.message || String(err)}`);
           failedCount++;
         }
         await new Promise((r) => setTimeout(r, 100));
       }
+
+      const remaining = Math.max(0, pool.length - offset - processed);
+      console.log(
+        `[PRICE_BATCH_END] total=${pool.length} processed=${processed} skippedManual=${skippedManual} stoppedByBudget=${stoppedByBudget} remaining=${remaining} codes=${JSON.stringify(processedCodes)}`
+      );
 
       let tursoSynced = true;
       let tursoError = null;
@@ -1199,9 +1267,15 @@ async function handleScannerRequest(req, res, ctx) {
       sendJson(res, 200, {
         success: true,
         gameId,
+        total: pool.length,
+        processed,
+        skippedManual,
+        stoppedByBudget,
+        remaining,
+        codes: processedCodes,
         updatedCount,
         failedCount,
-        remainingCount: Math.max(0, candidates.length - toProcess.length),
+        remainingCount: remaining,
         tursoSynced,
         ...(tursoError ? { tursoError } : {}),
         totalValueEur: Number(compartmentValueEur.toFixed(2)),
