@@ -218,12 +218,12 @@ function buildGeminiPrompts(promptGameId) {
     '1 has top flag/base serif, I is a straight bar, L has bottom horizontal bar; 5 has flat top bar, S is curved; 2 has curved top + flat base, Z has sharp diagonal). ' +
     'Never hallucinate unreadable characters: if glare hides part of a code, leave that part empty and set confidence to "low" or "medium". ' +
     'Return STRICT JSON only matching: ' +
-    '{ "cards": [{ "cardName": "", "englishName": "", "setCode": "", "collectorNumber": "", "passcode": "", "language": "", "edition": "", "confidence": "high|medium|low" }] }.';
+    '{ "cards": [{ "cardName": "", "englishName": "", "setCode": "", "collectorNumber": "", "passcode": "", "language": "", "edition": "", "looksExtendedArt": false, "confidence": "high|medium|low" }] }.';
 
   const userPrompt =
     `Active gameId: "${promptGameId}". ${gameHints[promptGameId] || ''} ` +
     'Extract ONLY the main largest central card in the frame into JSON: ' +
-    '{ "cards": [{ "cardName": "exact printed title on the card (e.g. A BAO A QU, L\'OMBRA SENZA LUCE)", "englishName": "official English TCG name (e.g. A Bao A Qu, the Lightless Shadow)", "setCode": "set prefix only, e.g. SUDA, LDS2, L26D, M21, SV04", "collectorNumber": "e.g. IT049, ITX11, IT001, 042, 123/198", "passcode": "8-digit Yu-Gi-Oh! passcode at bottom-left if visible (e.g. 84192580), else empty", "language": "it|en|ja|de|fr|es|pt|ko", "edition": "1st Edition|Unlimited|Limited Edition|Standard", "confidence": "high|medium|low" }] }.';
+    '{ "cards": [{ "cardName": "exact printed title on the card (e.g. A BAO A QU, L\'OMBRA SENZA LUCE)", "englishName": "official English TCG name (e.g. A Bao A Qu, the Lightless Shadow)", "setCode": "set prefix only, e.g. SUDA, LDS2, L26D, M21, SV04", "collectorNumber": "e.g. IT049, ITX11, IT001, 042, 123/198", "passcode": "8-digit Yu-Gi-Oh! passcode at bottom-left if visible (e.g. 84192580), else empty", "language": "it|en|ja|de|fr|es|pt|ko", "edition": "1st Edition|Unlimited|Limited Edition|Standard", "looksExtendedArt": "boolean: true if the artwork extends beyond the classic frame / is full or extended art, else false", "confidence": "high|medium|low" }] }.';
 
   return { systemInstruction, userPrompt };
 }
@@ -325,6 +325,11 @@ function parseCardEntry(gameId, rawCard) {
 
   const rawPasscode = String(rawCard?.passcode || '').replace(/\s+/g, '').trim();
   const passcode8Digit = /^\d{8}$/.test(rawPasscode) ? rawPasscode : null;
+  const looksExtendedArt = typeof rawCard?.looksExtendedArt === 'boolean'
+    ? rawCard.looksExtendedArt
+    : (String(rawCard?.looksExtendedArt || '').toLowerCase() === 'true'
+      ? true
+      : (String(rawCard?.looksExtendedArt || '').toLowerCase() === 'false' ? false : null));
 
   return {
     printedName: cardName,
@@ -341,6 +346,7 @@ function parseCardEntry(gameId, rawCard) {
     languageIso,
     edition: normalizeEdition(storeGameId, rawCard?.edition),
     observedFinish: String(rawCard?.finish || '').trim(),
+    looksExtendedArt,
     matchedZones: {
       ...(setCode ? { setCode: 'structured_ocr' } : {}),
       ...(collectorNumber ? { collectorNumber: 'structured_ocr' } : {})
@@ -670,8 +676,11 @@ function scheduleAsyncCardTraderEnrichment(variantsToRefresh, langLabel, catalog
     for (const { v, langLabel: lLabel, catalogStore: store, helpers: h } of jobs) {
       try {
         const ctRes = await h.fetchCardTraderPrice({
+          gameId: v.gameId || 'yugioh',
           blueprintId: v.externalIds?.cardtraderBlueprintId || null,
           code: v.printedCode,
+          setCode: v.setCode || '',
+          artVariant: v.artVariant || '',
           name: v.name,
           englishName: v.englishName,
           expansion: v.expansion,
@@ -698,7 +707,9 @@ function scheduleAsyncCardTraderEnrichment(variantsToRefresh, langLabel, catalog
           };
           changed = true;
         }
-      } catch (_) {}
+      } catch (err) {
+        console.error(`[CT_ERROR] code=${v?.printedCode || ''} msg=${err?.message || String(err)}`);
+      }
     }
     if (changed && jobs[0]?.catalogStore) jobs[0].catalogStore.save();
   }, 4500);
@@ -1271,6 +1282,22 @@ async function resolveCandidatesAndConfidenceBand({
 
   scheduleAsyncCardTraderEnrichment(primaryVariants, langMeta.label, catalogStore, helpers);
 
+  let printVariants = [];
+  if (typeof helpers?.listCardTraderPrintVariants === 'function') {
+    try {
+      printVariants = await helpers.listCardTraderPrintVariants({
+        gameId: storeGameId,
+        setCode: primarySlot?.setCode || extracted.setCode || '',
+        code: primaryVariants[0]?.printedCode || extracted.fullPrintedCode || '',
+        expansion: primarySlot?.setName || '',
+        baseNumber: primarySlot?.collectorNumber || extracted.collectorNumber || ''
+      });
+      if (!Array.isArray(printVariants)) printVariants = [];
+    } catch (_) {
+      printVariants = [];
+    }
+  }
+
   let confidenceBand = 'C';
   let bandReason = '';
   let preselectedVariantId = primaryVariants[0]?.variantId || null;
@@ -1320,6 +1347,41 @@ async function resolveCandidatesAndConfidenceBand({
     bandReason = `${levelLabels[degradationLevel]} — verifica la stampa.`;
   }
 
+  let needsReview = confidenceBand !== 'A';
+  let reviewReason = null;
+  let suggestedArtVariant = null;
+
+  if (printVariants.length > 0) {
+    const selectedVar = primaryVariants.find((v) => v.variantId === preselectedVariantId) || primaryVariants[0];
+    const targetRarityStr = selectedVar?.rarity || extracted.observedFinish || '';
+    const canonFn = typeof helpers?.canonicalizeYgoRarity === 'function'
+      ? helpers.canonicalizeYgoRarity
+      : (s) => String(s || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    const targetCanon = canonFn(targetRarityStr);
+    const matchingRarityPrints = targetCanon
+      ? printVariants.filter((p) => p.canonicalRarity === targetCanon)
+      : printVariants;
+
+    const distinctArts = new Set(matchingRarityPrints.map((p) => p.artVariant));
+    if (distinctArts.size >= 2) {
+      confidenceBand = 'B';
+      needsReview = true;
+      reviewReason = 'multiple_art_variants';
+      suggestedArtVariant = extracted.looksExtendedArt === true ? 'extended' : 'standard';
+      bandReason = 'Più versioni artwork disponibili (Standard / Extended Art) — conferma la stampa.';
+    } else if (matchingRarityPrints.length === 1 && typeof extracted.looksExtendedArt === 'boolean') {
+      const onlyArt = matchingRarityPrints[0].artVariant;
+      if ((extracted.looksExtendedArt === true && onlyArt === 'standard') ||
+          (extracted.looksExtendedArt === false && onlyArt === 'extended')) {
+        confidenceBand = 'B';
+        needsReview = true;
+        reviewReason = 'art_variant_mismatch';
+        suggestedArtVariant = onlyArt;
+        bandReason = `Artwork rilevato (${extracted.looksExtendedArt ? 'Extended' : 'Standard'}) diverso dall'unica stampa della rarità (${onlyArt}).`;
+      }
+    }
+  }
+
   const resolvedConfidence = confidenceBand === 'A'
     ? 'high'
     : confidenceBand === 'B'
@@ -1357,7 +1419,12 @@ async function resolveCandidatesAndConfidenceBand({
     preselectedVariantId,
     edition: extracted.edition || '1st Edition',
     language: langMeta.label,
-    languageIso: langIso
+    languageIso: langIso,
+    looksExtendedArt: extracted.looksExtendedArt ?? null,
+    printVariants,
+    needsReview,
+    ...(reviewReason ? { reviewReason } : {}),
+    ...(suggestedArtVariant ? { suggestedArtVariant } : {})
   };
 
   return {
@@ -1365,6 +1432,11 @@ async function resolveCandidatesAndConfidenceBand({
     confidenceBand,
     confidence: resolvedConfidence,
     bandReason,
+    needsReview,
+    ...(reviewReason ? { reviewReason } : {}),
+    ...(suggestedArtVariant ? { suggestedArtVariant } : {}),
+    looksExtendedArt: extracted.looksExtendedArt ?? null,
+    printVariants,
     preselectedVariantId,
     roiSignature,
     language: langMeta.label,

@@ -329,8 +329,11 @@ class FourLevelCatalogStore {
     const rarity = raw.rarity || 'Rare';
     const edition = raw.edition || '1st Edition';
     const finish = raw.finish || inferFinishFromRarity(rarity);
-    const variantId = `${slotId}__${slugify(rarity)}__${slugify(edition)}`;
+    const artVariant = String(raw.artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard';
+    const baseVariantId = `${slotId}__${slugify(rarity)}__${slugify(edition)}`;
+    const variantId = artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId;
     const existingVar = this.data.variants[variantId] || {};
+    const bpIdVal = raw.blueprintId || raw.cardtraderBlueprintId || null;
 
     const cmTrend = Number(raw.cmTrend ?? existingVar.priceCache?.cmTrend ?? 0);
     const cmMin = Number(raw.cmMin ?? existingVar.priceCache?.cmMin ?? 0);
@@ -348,11 +351,12 @@ class FourLevelCatalogStore {
       rarity,
       finish,
       edition,
+      artVariant,
       visualHint: mod.describeVariantVisualCues({ rarity, finish, edition }),
       // Tabella di Riconciliazione ID Esterni Marketplace (Sezione 3)
       externalIds: {
         ...(existingVar.externalIds || {}),
-        ...(raw.blueprintId ? { cardtraderBlueprintId: raw.blueprintId } : {}),
+        ...(bpIdVal ? { cardtraderBlueprintId: bpIdVal } : {}),
         ...(raw.cardTraderUrl ? { cardtraderUrl: raw.cardTraderUrl } : {}),
         ...(raw.ygoprodeckUrl ? { ygoprodeckUrl: raw.ygoprodeckUrl } : {}),
         cardmarketSearchKey: `${setCode}-${collectorNumber}`
@@ -954,6 +958,7 @@ class FourLevelCatalogStore {
           rarity: variant.rarity || '',
           finish: variant.finish || '',
           edition: variant.edition || '',
+          artVariant: variant.artVariant || 'standard',
           visualHint: variant.visualHint || '',
           externalIds: variant.externalIds || {},
           price:

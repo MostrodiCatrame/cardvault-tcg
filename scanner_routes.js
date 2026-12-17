@@ -104,14 +104,6 @@ function normalizeCanonicalGameId(rawGame) {
   return 'yugioh';
 }
 
-function getCardTraderGameId(gameId) {
-  if (gameId === 'yugioh') return 4;
-  if (gameId === 'pokemon') return 5;
-  if (gameId === 'riftbound') return 22;
-  if (gameId === 'mtg') return 1;
-  return null;
-}
-
 function httpsGetJson(url, headers = {}, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { headers }, (res) => {
@@ -403,7 +395,7 @@ async function searchJustTcgCatalog(ctx, gameId, query, limit = 25) {
 
 async function searchCardTraderCatalog(ctx, gameId, query, limit = 25) {
   const token = typeof ctx.getCardTraderToken === 'function' ? ctx.getCardTraderToken() : '';
-  const ctGameId = getCardTraderGameId(gameId);
+  const ctGameId = typeof ctx.getCardTraderGameId === 'function' ? await ctx.getCardTraderGameId(gameId) : null;
   if (!token || !ctGameId || typeof ctx.getAllExpansions !== 'function' || typeof ctx.getExpansionBlueprints !== 'function') {
     return { items: [], skipped: 'NO_TOKEN' };
   }
@@ -603,6 +595,7 @@ function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
   const targetLang = String(language || 'Italiano (ITA)').trim();
   const targetFinish = String(enrichedVariant.finish || '').toLowerCase().trim();
   const targetRarity = String(enrichedVariant.rarity || '').toLowerCase().trim();
+  const targetArtVariant = String(enrichedVariant.artVariant || 'standard').toLowerCase().trim();
 
   const matchIdx = cards.findIndex((c) => {
     const codeMatch = String(c.code || '').toUpperCase().trim() === targetCode;
@@ -610,6 +603,8 @@ function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
     if (!codeMatch || !langMatch) return false;
     const expMatch = !targetExpansion || !c.expansion || String(c.expansion).toLowerCase().trim() === targetExpansion;
     if (!expMatch) return false;
+    const cArt = String(c.artVariant || 'standard').toLowerCase().trim();
+    if (cArt !== targetArtVariant) return false;
     if (targetFinish && c.finish) {
       return String(c.finish).toLowerCase().trim() === targetFinish;
     }
@@ -637,6 +632,7 @@ function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
         rarity: enrichedVariant.rarity || 'Rare',
         finish: enrichedVariant.finish || 'Standard',
         edition: enrichedVariant.edition || '1st Edition',
+        artVariant: enrichedVariant.artVariant || 'standard',
         language: targetLang,
         condition: 'Near Mint',
         quantity: deltaQty,
@@ -741,7 +737,7 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
   }
 }
 
-const PRICING_LOGIC_VERSION = 3;
+const PRICING_LOGIC_VERSION = 4;
 
 function fallbackCanonicalizeYgoRarity(str) {
   const raw = String(str || '').trim().toLowerCase();
@@ -842,10 +838,11 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
     try {
       const ygoNorm = gameId === 'yugioh' ? normalizeYgoSetCodeToEn(printedCode) : null;
       const ctRes = await ctx.fetchCardTraderPrice({
+        gameId,
         blueprintId: variant?.externalIds?.cardtraderBlueprintId || null,
         code: ygoNorm ? ygoNorm.normalizedEnCode : printedCode,
         setCode: slot?.setCode || '',
-        artVariant: variant?.artVariant || '',
+        artVariant: variant?.artVariant || 'standard',
         englishName: engName,
         name: concept?.localizedNames?.it || engName,
         expansion: slot?.setName || '',
@@ -928,7 +925,9 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
           }
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      console.error(`[CT_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
+    }
   } else if (gameId === 'mtg') {
     try {
       const setCode = String(slot?.setCode || '').trim().toLowerCase();
@@ -950,7 +949,9 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
           result.source = result.source ? `${result.source}+scryfall` : 'scryfall';
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      console.error(`[CT_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
+    }
   } else if (gameId === 'pokemon') {
     try {
       const setCode = String(slot?.setCode || '').trim().toLowerCase();
@@ -973,7 +974,9 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
         if (low > 0) result.cmMin = Number(low.toFixed(2));
         result.source = result.source ? `${result.source}+tcgdex` : 'tcgdex';
       }
-    } catch (_) {}
+    } catch (err) {
+      console.error(`[CT_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
+    }
   }
 
   return result;
@@ -1191,7 +1194,7 @@ async function handleScannerRequest(req, res, ctx) {
             ? ` bpDebug=${JSON.stringify(live.bpDebug)}`
             : '';
           console.log(
-            `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
+            `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" expMatched="${live.bpDebug?.expMatched || '-'}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
           );
 
           if (live.source || isResetMode) {
@@ -1330,6 +1333,7 @@ async function handleScannerRequest(req, res, ctx) {
         rarity: String(payload.rarity || 'Common').trim() || 'Common',
         finish: payload.finish ? String(payload.finish).trim() : undefined,
         edition: String(payload.edition || defaultEdition).trim() || defaultEdition,
+        artVariant: String(payload.artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard',
         language,
         languageIso,
         passcode: payload.passcode || null,
@@ -1346,7 +1350,7 @@ async function handleScannerRequest(req, res, ctx) {
         ctTrend: Number(payload.ctTrend) || 0,
         ebTrend: Number(payload.ebTrend) || 0,
         ygoprodeckUrl: payload.ygoprodeckUrl || '',
-        blueprintId: payload.blueprintId || null,
+        blueprintId: payload.blueprintId || payload.cardtraderBlueprintId || null,
         cardTraderUrl: payload.cardTraderUrl || ''
       });
 
@@ -1812,7 +1816,9 @@ async function handleScannerRequest(req, res, ctx) {
           fetchYgoProDeck: ctx.fetchYgoProDeck,
           fetchCardTraderPrice: ctx.fetchCardTraderPrice,
           getAllExpansions: ctx.getAllExpansions,
-          getExpansionBlueprints: ctx.getExpansionBlueprints
+          getExpansionBlueprints: ctx.getExpansionBlueprints,
+          listCardTraderPrintVariants: ctx.listCardTraderPrintVariants,
+          canonicalizeYgoRarity: ctx.canonicalizeYgoRarity
         }
       });
       const dbMs = logTrace(
@@ -1930,7 +1936,9 @@ async function handleScannerRequest(req, res, ctx) {
           fetchYgoProDeck: ctx.fetchYgoProDeck,
           fetchCardTraderPrice: ctx.fetchCardTraderPrice,
           getAllExpansions: ctx.getAllExpansions,
-          getExpansionBlueprints: ctx.getExpansionBlueprints
+          getExpansionBlueprints: ctx.getExpansionBlueprints,
+          listCardTraderPrintVariants: ctx.listCardTraderPrintVariants,
+          canonicalizeYgoRarity: ctx.canonicalizeYgoRarity
         }
       });
 
@@ -1969,6 +1977,9 @@ async function handleScannerRequest(req, res, ctx) {
         code,
         rarity,
         edition,
+        artVariant = null,
+        blueprintId = null,
+        cardtraderBlueprintId = null,
         language = 'Italiano (ITA)',
         gameId = 'yugioh',
         expansion = '',
@@ -1982,6 +1993,9 @@ async function handleScannerRequest(req, res, ctx) {
         newCode = null,
         updateRarity = false,
         newRarity = null,
+        updateArtVariant = false,
+        newArtVariant = null,
+        newBlueprintId = null,
         updatePrice = false,
         manualPrice = null,
         priceSource = null
@@ -2204,14 +2218,20 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
-      // Aggiornamento rapido rarità per carte già salvate (es. pill rarità in raffica auto-salvata)
-      if (updateRarity && newRarity) {
-        const cleanNewRarity = String(newRarity).trim();
+      // Aggiornamento rapido rarità e/o artVariant ('standard' <-> 'extended') per carte già salvate
+      if ((updateRarity && newRarity) || ((updateArtVariant || newArtVariant) && (newArtVariant || artVariant))) {
         const oldVar = variantId ? store.data.variants[variantId] : null;
-        if (oldVar && cleanNewRarity) {
+        if (oldVar) {
           const concept = store.data.concepts[oldVar.conceptId] || {};
           const slot = store.data.expansionSlots[oldVar.slotId] || {};
-          const nextFinish = inferFinishFromRarity(cleanNewRarity);
+          const cleanNewRarity = newRarity ? String(newRarity).trim() : oldVar.rarity;
+          const rawNextArt = newArtVariant || artVariant || oldVar.artVariant || 'standard';
+          const nextArtVariant = String(rawNextArt).trim().toLowerCase() === 'extended' ? 'extended' : 'standard';
+          const nextFinish = newRarity ? inferFinishFromRarity(cleanNewRarity) : oldVar.finish;
+          const artOrRarityChanged = nextArtVariant !== (oldVar.artVariant || 'standard') || cleanNewRarity !== oldVar.rarity;
+          const explicitBpId = newBlueprintId || cardtraderBlueprintId || blueprintId || null;
+          const nextBpId = explicitBpId || (artOrRarityChanged ? null : oldVar.externalIds?.cardtraderBlueprintId);
+
           const up = store.upsertCatalogChain({
             game: oldVar.gameId,
             name: concept.localizedNames?.it || concept.canonicalName,
@@ -2225,56 +2245,116 @@ async function handleScannerRequest(req, res, ctx) {
             rarity: cleanNewRarity,
             finish: nextFinish,
             edition: edition || oldVar.edition,
+            artVariant: nextArtVariant,
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
-            blueprintId: oldVar.externalIds?.cardtraderBlueprintId,
-            cmMin: oldVar.priceCache?.cmMin || 0,
-            cmTrend: oldVar.priceCache?.cmTrend || 0,
-            ctMin: oldVar.priceCache?.ctMin || 0,
-            ctTrend: oldVar.priceCache?.ctTrend || 0
+            blueprintId: nextBpId,
+            cmMin: artOrRarityChanged ? 0 : (oldVar.priceCache?.cmMin || 0),
+            cmTrend: artOrRarityChanged ? 0 : (oldVar.priceCache?.cmTrend || 0),
+            ctMin: artOrRarityChanged ? 0 : (oldVar.priceCache?.ctMin || 0),
+            ctTrend: artOrRarityChanged ? 0 : (oldVar.priceCache?.ctTrend || 0)
           });
           const newVar = up.variant;
+
+          let commitRes = null;
+          let movedQty = 1;
           if (newVar.variantId !== oldVar.variantId) {
-            store.addOrUpdateInventory({
+            const existingInv = store.findInventoryItem({
+              inventoryId,
+              id,
+              key,
               variantId: oldVar.variantId,
               language,
-              deltaQty: -1,
+              gameId: oldVar.gameId
+            });
+            movedQty = Math.max(1, Number(existingInv?.quantity) || 1);
+            const targetLang = existingInv?.language || language;
+            store.addOrUpdateInventory({
+              variantId: oldVar.variantId,
+              language: targetLang,
+              deltaQty: -movedQty,
               roiSignature: null
             });
-            const commitRes = store.addOrUpdateInventory({
+            commitRes = store.addOrUpdateInventory({
               variantId: newVar.variantId,
-              language,
-              deltaQty: 1,
+              language: targetLang,
+              deltaQty: movedQty,
               roiSignature
             });
-            await store.flushSave();
-
-            const commonMeta = {
-              name: concept.localizedNames?.it || concept.canonicalName,
-              englishName: concept.canonicalName,
-              expansion: slot.setName,
-              imageUrl: concept.imageUrl,
-              imageUrlLarge: concept.imageUrlLarge
-            };
-            const legacySync = await syncVariantsBatchToLegacyStores(ctx, [
-              { enrichedVariant: { ...oldVar, ...commonMeta }, language, deltaQty: -1 },
-              { enrichedVariant: { ...newVar, ...commonMeta }, language, deltaQty: 1 }
-            ]);
-            metaDeckRepository.invalidateRankingCache(oldVar.gameId);
-            sendJson(res, 200, {
-              success: true,
-              variantId: newVar.variantId,
-              rarity: newVar.rarity,
-              tursoSynced: legacySync.tursoSynced,
-              ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
-              ...commitRes
-            });
-            return true;
           }
+
+          // Refresh immediato priceCache su Turso per la nuova variante
+          try {
+            const live = await fetchLivePriceForVariant(ctx, {
+              gameId: newVar.gameId,
+              concept,
+              slot,
+              variant: newVar,
+              language
+            });
+            if (live) {
+              const { finalPrice: nextMarketAvg, priceWarning } = reconcileProviderPrices({
+                ctTrend: live.ctTrend,
+                ctConfidence: live.ctConfidence || (live.ctTrend > 0 ? 'medium' : 'none'),
+                ctEditionMatched: live.ctEditionMatched,
+                cmTrend: live.cmTrend,
+                ebTrend: live.ebTrend
+              });
+              newVar.priceCache = {
+                ...(newVar.priceCache || {}),
+                cmMin: live.cmMin || 0,
+                cmTrend: live.cmTrend || 0,
+                cmIsEstimate: Boolean(live.cmIsEstimate),
+                ctMin: live.ctMin || 0,
+                ctTrend: live.ctTrend || 0,
+                ctConfidence: live.ctConfidence || 'none',
+                ebTrend: live.ebTrend || 0,
+                marketAvgEur: nextMarketAvg,
+                pricingVersion: PRICING_LOGIC_VERSION,
+                ...(priceWarning ? { priceWarning } : {}),
+                updatedAt: new Date().toISOString(),
+                ttlExpiresAt: Date.now() + 24 * 60 * 60 * 1000
+              };
+              if (live.blueprintId) {
+                newVar.externalIds = {
+                  ...(newVar.externalIds || {}),
+                  cardtraderBlueprintId: live.blueprintId
+                };
+              }
+              store._dirty.variants.add(newVar.variantId);
+            }
+          } catch (err) {
+            console.error(`[CT_ERROR] code=${newVar.printedCode || ''} msg=${err?.message || String(err)}`);
+          }
+
+          await store.save();
+          await store.flushSave();
+
+          const commonMeta = {
+            name: concept.localizedNames?.it || concept.canonicalName,
+            englishName: concept.canonicalName,
+            expansion: slot.setName,
+            imageUrl: concept.imageUrl,
+            imageUrlLarge: concept.imageUrlLarge
+          };
+          const legacySync = newVar.variantId !== oldVar.variantId
+            ? await syncVariantsBatchToLegacyStores(ctx, [
+                { enrichedVariant: { ...oldVar, ...commonMeta }, language, deltaQty: -movedQty },
+                { enrichedVariant: { ...newVar, ...commonMeta }, language, deltaQty: movedQty }
+              ])
+            : await syncVariantToLegacyStores(ctx, { ...newVar, ...commonMeta }, language, 0);
+
+          metaDeckRepository.invalidateRankingCache(oldVar.gameId);
           sendJson(res, 200, {
             success: true,
-            variantId: oldVar.variantId,
-            rarity: oldVar.rarity
+            variantId: newVar.variantId,
+            rarity: newVar.rarity,
+            artVariant: newVar.artVariant,
+            priceCache: newVar.priceCache,
+            externalIds: newVar.externalIds,
+            tursoSynced: legacySync.tursoSynced,
+            ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
+            ...(commitRes || {})
           });
           return true;
         }
@@ -2287,9 +2367,15 @@ async function handleScannerRequest(req, res, ctx) {
         // genera/allinea la variante corrispondente sullo stesso ExpansionSlot!
         let finalVariantId = variantId;
         const requestedRarity = rarity ? String(rarity).trim() : '';
+        const requestedArtVariant = artVariant
+          ? (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard')
+          : (variantObj.artVariant || 'standard');
+        const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
         const editionChanged = Boolean(edition && edition !== variantObj.edition);
         const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
-        if (editionChanged || rarityChanged) {
+        const artChanged = requestedArtVariant !== (variantObj.artVariant || 'standard');
+        const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
+        if (editionChanged || rarityChanged || artChanged || bpChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
           const nextRarity = requestedRarity || variantObj.rarity;
@@ -2307,13 +2393,14 @@ async function handleScannerRequest(req, res, ctx) {
             rarity: nextRarity,
             finish: nextFinish,
             edition: edition || variantObj.edition,
+            artVariant: requestedArtVariant,
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
-            blueprintId: variantObj.externalIds?.cardtraderBlueprintId,
-            cmMin: variantObj.priceCache?.cmMin || 0,
-            cmTrend: variantObj.priceCache?.cmTrend || 0,
-            ctMin: variantObj.priceCache?.ctMin || 0,
-            ctTrend: variantObj.priceCache?.ctTrend || 0
+            blueprintId: requestedBpId,
+            cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
+            cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
+            ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),
+            ctTrend: artChanged ? 0 : (variantObj.priceCache?.ctTrend || 0)
           });
           variantObj = up.variant;
           finalVariantId = up.variant.variantId;
@@ -2464,6 +2551,8 @@ async function handleScannerRequest(req, res, ctx) {
           rarity: rarity || 'Common',
           finish: 'Standard',
           edition: edition || '1st Edition',
+          artVariant: String(artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard',
+          blueprintId: cardtraderBlueprintId || blueprintId || null,
           language,
           imageUrl: imageUrl || '',
           imageUrlLarge: imageUrlLarge || ''
@@ -2550,9 +2639,15 @@ async function handleScannerRequest(req, res, ctx) {
 
         let finalVariantId = variantId;
         const requestedRarity = rarity ? String(rarity).trim() : '';
+        const requestedArtVariant = artVariant
+          ? (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard')
+          : (variantObj.artVariant || 'standard');
+        const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
         const editionChanged = Boolean(edition && edition !== variantObj.edition);
         const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
-        if (editionChanged || rarityChanged) {
+        const artChanged = requestedArtVariant !== (variantObj.artVariant || 'standard');
+        const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
+        if (editionChanged || rarityChanged || artChanged || bpChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
           const nextRarity = requestedRarity || variantObj.rarity;
@@ -2570,13 +2665,14 @@ async function handleScannerRequest(req, res, ctx) {
             rarity: nextRarity,
             finish: nextFinish,
             edition: edition || variantObj.edition,
+            artVariant: requestedArtVariant,
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
-            blueprintId: variantObj.externalIds?.cardtraderBlueprintId,
-            cmMin: variantObj.priceCache?.cmMin || 0,
-            cmTrend: variantObj.priceCache?.cmTrend || 0,
-            ctMin: variantObj.priceCache?.ctMin || 0,
-            ctTrend: variantObj.priceCache?.ctTrend || 0
+            blueprintId: requestedBpId,
+            cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
+            cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
+            ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),
+            ctTrend: artChanged ? 0 : (variantObj.priceCache?.ctTrend || 0)
           });
           variantObj = up.variant;
           finalVariantId = up.variant.variantId;
