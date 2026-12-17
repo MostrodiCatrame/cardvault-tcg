@@ -365,6 +365,7 @@ class FourLevelCatalogStore {
         ebTrend,
         marketAvgEur:
           [cmTrend, ctTrend, ebTrend].filter((p) => p > 0).reduce((a, b, _, arr) => a + b / arr.length, 0) || 0,
+        pricingVersion: Number(raw.pricingVersion ?? existingVar.priceCache?.pricingVersion ?? 2),
         updatedAt: new Date().toISOString(),
         ttlExpiresAt: Date.now() + PRICE_TTL_MS
       }

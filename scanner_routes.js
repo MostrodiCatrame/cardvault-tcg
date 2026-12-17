@@ -670,6 +670,26 @@ function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
     return true;
   }
 
+  if (deltaQty === 0 && matchIdx >= 0) {
+    if (cards[matchIdx].priceSource === 'manual') return false;
+    const pc = enrichedVariant.priceCache || {};
+    const nextPrice = Number(pc.marketAvgEur || pc.cmTrend || pc.ctTrend || pc.cmMin || pc.ctMin || 0);
+    cards[matchIdx] = {
+      ...cards[matchIdx],
+      cmMin: Number(pc.cmMin) || 0,
+      cmTrend: Number(pc.cmTrend) || 0,
+      ctMin: Number(pc.ctMin) || 0,
+      ctTrend: Number(pc.ctTrend) || 0,
+      ebMin: Number(pc.cmMin) || 0,
+      ebTrend: Number(pc.ebTrend || pc.cmTrend) || 0,
+      marketAvgEur: nextPrice,
+      price: nextPrice,
+      blueprintId: enrichedVariant.externalIds?.cardtraderBlueprintId || null,
+      updatedAt: new Date().toISOString()
+    };
+    return true;
+  }
+
   return false;
 }
 
@@ -721,6 +741,65 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
   }
 }
 
+const PRICING_LOGIC_VERSION = 2;
+
+function fallbackCanonicalizeYgoRarity(str) {
+  const raw = String(str || '').trim().toLowerCase();
+  if (!raw) return '';
+  const modifiers = [];
+  if (/\boverframe\b|\bover\s*frame\b/.test(raw)) modifiers.push('overframe');
+  if (/\bstarlight\b/.test(raw)) modifiers.push('starlight');
+  if (/\bquarter\s*century\b|\bqcsr\b|\b25th\b/.test(raw)) modifiers.push('quarter_century');
+  if (/\bprismatic\b/.test(raw)) modifiers.push('prismatic');
+  if (/\bplatinum\b/.test(raw)) modifiers.push('platinum');
+  if (/\bcollector'?s?\b|\bcr\b/.test(raw)) modifiers.push('collector');
+  if (/\bghost\b/.test(raw)) modifiers.push('ghost');
+  if (/\bgold\b/.test(raw)) modifiers.push('gold');
+  let base = '';
+  if (/\bultimate\b|\butr\b/.test(raw)) base = 'ultimate';
+  else if (/\bsecret\b|\bsegreta\b|\bscr\b|\bqcsr\b/.test(raw)) base = 'secret';
+  else if (/\bultra\b|\bur\b/.test(raw)) base = 'ultra';
+  else if (/\bsuper\b(?!\s*short)|\bsr\b/.test(raw)) base = 'super';
+  else if (/\bcommon\b|\bcomune\b|\bshort\s*print\b/.test(raw)) base = 'common';
+  else if (/\brare\b|\brara\b|^r$/.test(raw)) base = 'rare';
+  if (modifiers.length > 0 && !base) base = 'rare';
+  if (!base && modifiers.length === 0) return raw.replace(/[^a-z0-9]/g, '');
+  modifiers.sort();
+  return [...modifiers, base].filter(Boolean).join(':');
+}
+
+function reconcileProviderPrices({ ctTrend = 0, ctConfidence = 'none', ctEditionMatched = true, cmTrend = 0, ebTrend = 0 }) {
+  let finalPrice = 0;
+  let priceWarning = null;
+
+  if (ctTrend > 0 && cmTrend > 0) {
+    const ratio = Math.max(ctTrend, cmTrend) / Math.min(ctTrend, cmTrend);
+    if (ctConfidence === 'low' && (ctTrend > cmTrend * 5 || ctTrend < cmTrend / 5)) {
+      priceWarning = `Divergenza estrema CT (€${ctTrend}) vs CM/Est (€${cmTrend}) con confidenza low`;
+      finalPrice = cmTrend;
+    } else if (ratio > 3) {
+      if (ctEditionMatched !== false && ctConfidence !== 'low') {
+        finalPrice = ctTrend;
+      } else {
+        finalPrice = ctConfidence === 'low' ? cmTrend : ctTrend;
+      }
+      priceWarning = `Divergenza >3x tra CT (€${ctTrend}) e CM/Est (€${cmTrend})`;
+    } else if (ebTrend > 0 && Math.max(ctTrend, ebTrend) / Math.min(ctTrend, ebTrend) <= 3) {
+      finalPrice = Number((0.60 * ctTrend + 0.25 * cmTrend + 0.15 * ebTrend).toFixed(2));
+    } else {
+      finalPrice = Number((0.70 * ctTrend + 0.30 * cmTrend).toFixed(2));
+    }
+  } else if (ctTrend > 0) {
+    finalPrice = Number(ctTrend.toFixed(2));
+  } else if (cmTrend > 0) {
+    finalPrice = Number(cmTrend.toFixed(2));
+  } else if (ebTrend > 0) {
+    finalPrice = Number(ebTrend.toFixed(2));
+  }
+
+  return { finalPrice: Number((finalPrice || 0).toFixed(2)), priceWarning };
+}
+
 function getEffectiveItemUnitPrice(it) {
   return (
     Number(it?.price) ||
@@ -734,12 +813,26 @@ function getEffectiveItemUnitPrice(it) {
 }
 
 async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, language }) {
-  const result = { cmMin: 0, cmTrend: 0, ctMin: 0, ctTrend: 0, ebTrend: 0, blueprintId: null, source: null };
+  const result = {
+    cmMin: 0,
+    cmTrend: 0,
+    cmIsEstimate: false,
+    ctMin: 0,
+    ctTrend: 0,
+    ctConfidence: 'none',
+    ctEditionMatched: false,
+    ctFilterLevel: '',
+    ctMatchedCount: 0,
+    ebTrend: 0,
+    blueprintId: null,
+    source: null
+  };
   const engName = String(concept?.canonicalName || concept?.localizedNames?.it || '').trim();
   const printedCode = String(variant?.printedCode || '').trim().toUpperCase();
   const rarity = String(variant?.rarity || '').trim();
   const finish = String(variant?.finish || '').trim().toLowerCase();
   const isFoil = finish.includes('foil') || /secret|ultra|super|starlight|ghost|ultimate|collector|foil/i.test(rarity);
+  const canonRarity = typeof ctx.canonicalizeYgoRarity === 'function' ? ctx.canonicalizeYgoRarity : fallbackCanonicalizeYgoRarity;
 
   // 1. CardTrader (se token configurato)
   if (typeof ctx.getCardTraderToken === 'function' && ctx.getCardTraderToken() && typeof ctx.fetchCardTraderPrice === 'function') {
@@ -763,6 +856,10 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
       ) {
         if (Number(ctRes.minPrice) > 0) result.ctMin = Number(ctRes.minPrice);
         if (Number(ctRes.trendPrice) > 0) result.ctTrend = Number(ctRes.trendPrice);
+        result.ctConfidence = ctRes.confidence || 'high';
+        result.ctEditionMatched = ctRes.editionMatched !== false;
+        result.ctFilterLevel = ctRes.filterLevel || '';
+        result.ctMatchedCount = Number(ctRes.matchedListingsCount) || 0;
         if (ctRes.blueprintId) result.blueprintId = ctRes.blueprintId;
         result.source = 'cardtrader';
       }
@@ -796,19 +893,28 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
       if (ygoCard) {
         const sets = Array.isArray(ygoCard.card_sets) ? ygoCard.card_sets : [];
         const targetCode = ygoNorm ? ygoNorm.normalizedEnCode : printedCode;
-        const targetRarity = rarity.toLowerCase();
-        const exactMatch =
-          sets.find((s) => String(s.set_code || '').toUpperCase() === targetCode && String(s.set_rarity || '').toLowerCase() === targetRarity) ||
-          sets.find((s) => String(s.set_code || '').toUpperCase() === targetCode) ||
-          sets.find((s) => targetRarity && String(s.set_rarity || '').toLowerCase() === targetRarity);
-        const setPriceEur = exactMatch && Number(exactMatch.set_price) > 0 ? Number((Number(exactMatch.set_price) * 0.92).toFixed(2)) : 0;
-        // Vietato usare cardmarket_price globale (prezzo Common minimo) per carte di rarità superiore a Common
-        const cmFloor = isCommonYgoRarity(rarity) ? (Number(ygoCard.card_prices?.[0]?.cardmarket_price) || 0) : 0;
-        const chosenCm = setPriceEur > 0 ? setPriceEur : cmFloor;
-        if (chosenCm > 0) {
-          result.cmTrend = chosenCm;
-          result.cmMin = setPriceEur > 0 ? Number((setPriceEur * 0.9).toFixed(2)) : cmFloor;
-          result.source = result.source ? `${result.source}+ygoprodeck` : 'ygoprodeck';
+        const targetRarityCanon = canonRarity(rarity);
+        const exactMatch = sets.find((s) => {
+          const sCodeNorm = normalizeYgoSetCodeToEn(String(s.set_code || '').trim().toUpperCase())?.normalizedEnCode || String(s.set_code || '').trim().toUpperCase();
+          if (sCodeNorm !== targetCode) return false;
+          if (!targetRarityCanon) return true;
+          return canonRarity(s.set_rarity) === targetRarityCanon;
+        });
+
+        if (exactMatch) {
+          const setPriceEur = Number(exactMatch.set_price) > 0 ? Number((Number(exactMatch.set_price) * 0.92).toFixed(2)) : 0;
+          const cmFloor = isCommonYgoRarity(rarity) ? (Number(ygoCard.card_prices?.[0]?.cardmarket_price) || 0) : 0;
+          if (setPriceEur > 0) {
+            result.cmTrend = setPriceEur;
+            result.cmMin = Number((setPriceEur * 0.9).toFixed(2));
+            result.cmIsEstimate = true;
+            result.source = result.source ? `${result.source}+ygoprodeck` : 'ygoprodeck';
+          } else if (cmFloor > 0) {
+            result.cmTrend = cmFloor;
+            result.cmMin = cmFloor;
+            result.cmIsEstimate = false;
+            result.source = result.source ? `${result.source}+ygoprodeck` : 'ygoprodeck';
+          }
         }
       }
     } catch (_) {}
@@ -967,9 +1073,10 @@ async function handleScannerRequest(req, res, ctx) {
         const variant = store.data.variants[it.variantId];
         if (!variant || isManualProtected(it, variant)) continue;
         const expired = !variant.priceCache?.ttlExpiresAt || variant.priceCache.ttlExpiresAt <= Date.now();
+        const staleVersion = (Number(variant.priceCache?.pricingVersion) || 1) < PRICING_LOGIC_VERSION;
         const hasNoPrice = getEffectiveItemUnitPrice(it) <= 0;
-        if (force || expired || hasNoPrice) {
-          candidates.push({ it, variant });
+        if (force || staleVersion || expired || hasNoPrice) {
+          candidates.push({ it, variant, staleVersion });
         }
       }
 
@@ -980,7 +1087,8 @@ async function handleScannerRequest(req, res, ctx) {
         })
         .reduce((acc, it) => {
           if (!acc.some((x) => x.it.variantId === it.variantId)) {
-            acc.push({ it, variant: store.data.variants[it.variantId] });
+            const v = store.data.variants[it.variantId];
+            acc.push({ it, variant: v, staleVersion: (Number(v.priceCache?.pricingVersion) || 1) < PRICING_LOGIC_VERSION });
           }
           return acc;
         }, [])
@@ -990,11 +1098,12 @@ async function handleScannerRequest(req, res, ctx) {
       let failedCount = 0;
       const legacyToSync = [];
 
-      for (const { it, variant } of toProcess) {
+      for (const { it, variant, staleVersion } of toProcess) {
         if (Date.now() > deadlineMs) break;
         if (isManualProtected(it, variant)) continue;
         const concept = store.data.concepts[variant.conceptId] || {};
         const slot = store.data.expansionSlots[variant.slotId] || {};
+        const isResetMode = force || staleVersion;
         try {
           const live = await fetchLivePriceForVariant(ctx, {
             gameId,
@@ -1005,31 +1114,47 @@ async function handleScannerRequest(req, res, ctx) {
           });
 
           const prev = variant.priceCache || {};
-          const nextCmMin = live.cmMin > 0 ? live.cmMin : (Number(prev.cmMin) || 0);
-          const nextCmTrend = live.cmTrend > 0 ? live.cmTrend : (Number(prev.cmTrend) || 0);
-          const nextCtMin = live.ctMin > 0 ? live.ctMin : (Number(prev.ctMin) || 0);
-          const nextCtTrend = live.ctTrend > 0 ? live.ctTrend : (Number(prev.ctTrend) || 0);
-          const nextEbTrend = live.ebTrend > 0 ? live.ebTrend : (Number(prev.ebTrend) || 0);
+          const nextCmMin = live.cmMin > 0 ? live.cmMin : (isResetMode ? 0 : (Number(prev.cmMin) || 0));
+          const nextCmTrend = live.cmTrend > 0 ? live.cmTrend : (isResetMode ? 0 : (Number(prev.cmTrend) || 0));
+          const nextCtMin = live.ctMin > 0 ? live.ctMin : (isResetMode ? 0 : (Number(prev.ctMin) || 0));
+          const nextCtTrend = live.ctTrend > 0 ? live.ctTrend : (isResetMode ? 0 : (Number(prev.ctTrend) || 0));
+          const nextEbTrend = live.ebTrend > 0 ? live.ebTrend : (isResetMode ? 0 : (Number(prev.ebTrend) || 0));
 
-          const avgPool = [nextCmTrend, nextCtTrend, nextEbTrend].filter((p) => p > 0);
-          const nextMarketAvg = avgPool.length > 0
-            ? Number((avgPool.reduce((a, b) => a + b, 0) / avgPool.length).toFixed(2))
-            : (Number(prev.marketAvgEur) || 0);
+          const { finalPrice: nextMarketAvg, priceWarning } = reconcileProviderPrices({
+            ctTrend: nextCtTrend,
+            ctConfidence: live.ctConfidence || (nextCtTrend > 0 ? 'medium' : 'none'),
+            ctEditionMatched: live.ctEditionMatched,
+            cmTrend: nextCmTrend,
+            ebTrend: nextEbTrend
+          });
 
-          if (live.source) {
+          console.log(
+            `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" filter="${live.ctFilterLevel || '-'}" matched=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} final=${nextMarketAvg} bp=${live.blueprintId || 'none'}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
+          );
+
+          if (live.source || isResetMode) {
             variant.priceCache = {
               cmMin: nextCmMin,
               cmTrend: nextCmTrend,
+              cmIsEstimate: Boolean(live.cmIsEstimate),
               ctMin: nextCtMin,
               ctTrend: nextCtTrend,
+              ctConfidence: live.ctConfidence || 'none',
               ebTrend: nextEbTrend,
               marketAvgEur: nextMarketAvg,
+              pricingVersion: PRICING_LOGIC_VERSION,
+              ...(priceWarning ? { priceWarning } : {}),
               updatedAt: new Date().toISOString(),
               ttlExpiresAt: Date.now() + 24 * 60 * 60 * 1000
             };
-            if (live.blueprintId) {
-              variant.externalIds = { ...(variant.externalIds || {}), cardtraderBlueprintId: live.blueprintId };
+            const nextExtIds = { ...(variant.externalIds || {}) };
+            if (live.blueprintId && nextCtTrend > 0) {
+              nextExtIds.cardtraderBlueprintId = live.blueprintId;
+            } else if (isResetMode) {
+              delete nextExtIds.cardtraderBlueprintId;
             }
+            variant.externalIds = nextExtIds;
+            it.price = nextMarketAvg;
             store._dirty.variants.add(variant.variantId);
             updatedCount++;
             legacyToSync.push({
