@@ -1151,6 +1151,7 @@ async function handleScannerRequest(req, res, ctx) {
       let stoppedByBudget = false;
       const processedCodes = [];
       const legacyToSync = [];
+      const traceFailures = [];
 
       for (const { it, variant, staleVersion } of toProcess) {
         if (Date.now() > deadlineMs) {
@@ -1193,6 +1194,14 @@ async function handleScannerRequest(req, res, ctx) {
           const bpDebugStr = (live.bpDebug && (!live.blueprintId || (live.ctMatchedCount || 0) === 0))
             ? ` bpDebug=${JSON.stringify(live.bpDebug)}`
             : '';
+          if (live.bpDebug && (!live.blueprintId || (live.ctMatchedCount || 0) === 0)) {
+            traceFailures.push({
+              code: variant.printedCode || '',
+              rarity: variant.rarity || '',
+              bpId: live.blueprintId || null,
+              bpDebug: live.bpDebug
+            });
+          }
           console.log(
             `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" expMatched="${live.bpDebug?.expMatched || '-'}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
           );
@@ -1276,6 +1285,7 @@ async function handleScannerRequest(req, res, ctx) {
         stoppedByBudget,
         remaining,
         codes: processedCodes,
+        traceFailures,
         updatedCount,
         failedCount,
         remainingCount: remaining,
@@ -1330,7 +1340,10 @@ async function handleScannerRequest(req, res, ctx) {
         expansion: String(payload.expansion || expansionCode).trim(),
         collectorNumber,
         code,
-        rarity: String(payload.rarity || 'Common').trim() || 'Common',
+        rarity: (() => {
+          const r = String(payload.rarity || 'Common').trim();
+          return (!r || /^\d+$/.test(r)) ? 'Common' : r;
+        })(),
         finish: payload.finish ? String(payload.finish).trim() : undefined,
         edition: String(payload.edition || defaultEdition).trim() || defaultEdition,
         artVariant: String(payload.artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard',
@@ -2224,7 +2237,8 @@ async function handleScannerRequest(req, res, ctx) {
         if (oldVar) {
           const concept = store.data.concepts[oldVar.conceptId] || {};
           const slot = store.data.expansionSlots[oldVar.slotId] || {};
-          const cleanNewRarity = newRarity ? String(newRarity).trim() : oldVar.rarity;
+          const rawNewRarity = newRarity ? String(newRarity).trim() : '';
+          const cleanNewRarity = (rawNewRarity && !/^\d+$/.test(rawNewRarity)) ? rawNewRarity : oldVar.rarity;
           const rawNextArt = newArtVariant || artVariant || oldVar.artVariant || 'standard';
           const nextArtVariant = String(rawNextArt).trim().toLowerCase() === 'extended' ? 'extended' : 'standard';
           const nextFinish = newRarity ? inferFinishFromRarity(cleanNewRarity) : oldVar.finish;
@@ -2366,7 +2380,8 @@ async function handleScannerRequest(req, res, ctx) {
         // Se l'utente ha cambiato edizione o rarità con i pill 1-tap,
         // genera/allinea la variante corrispondente sullo stesso ExpansionSlot!
         let finalVariantId = variantId;
-        const requestedRarity = rarity ? String(rarity).trim() : '';
+        const rawReqRarity = rarity ? String(rarity).trim() : '';
+        const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
         const requestedArtVariant = artVariant
           ? (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard')
           : (variantObj.artVariant || 'standard');
@@ -2638,7 +2653,8 @@ async function handleScannerRequest(req, res, ctx) {
         if (!variantObj) continue;
 
         let finalVariantId = variantId;
-        const requestedRarity = rarity ? String(rarity).trim() : '';
+        const rawReqRarity = rarity ? String(rarity).trim() : '';
+        const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
         const requestedArtVariant = artVariant
           ? (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard')
           : (variantObj.artVariant || 'standard');
