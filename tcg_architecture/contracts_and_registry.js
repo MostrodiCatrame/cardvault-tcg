@@ -320,7 +320,7 @@ const RiftboundCompartment = {
   aspectRatioTuple: [63, 88],
   cardAspectRatio: 63 / 88,
   featureFlags: {
-    scanner: false,
+    scanner: true,
     catalog: true,
     expansionTracker: true,
     binderView: true,
@@ -369,7 +369,18 @@ class TcgWorkspaceRegistry {
   }
 
   getModule(gameId) {
-    return this.modules.get(gameId) || this.modules.get('yugioh');
+    const raw = String(gameId || '').trim().toLowerCase();
+    const normalized =
+      raw === 'ygo'
+        ? 'yugioh'
+        : raw === 'magic'
+          ? 'mtg'
+          : raw === 'pkm' || raw === 'ptcg'
+            ? 'pokemon'
+            : raw === 'rb' || raw === 'rft'
+              ? 'riftbound'
+              : raw;
+    return this.modules.get(normalized) || this.modules.get('yugioh');
   }
 
   listWorkspaces() {
