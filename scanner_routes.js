@@ -35,7 +35,7 @@ const {
   normalizeMtgCollectorNumber
 } = require('./scanner_engine');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
-const { FourLevelCatalogStore, inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
+const { FourLevelCatalogStore, inferFinishFromRarity, normalizeCanonicalGameId } = require('./tcg_architecture/four_level_store');
 const {
   computeStatisticalSynergies,
   computeSynergiesWithFallback,
@@ -100,14 +100,6 @@ let geminiKeyHydrated = false;
 
 const CATALOG_SEARCH_CACHE_TTL_MS = 30 * 60 * 1000;
 const catalogSearchCache = new Map();
-
-function normalizeCanonicalGameId(rawGame) {
-  const g = String(rawGame || 'yugioh').trim().toLowerCase();
-  if (g === 'magic' || g === 'mtg') return 'mtg';
-  if (g === 'pokemon' || g === 'pkm') return 'pokemon';
-  if (g === 'riftbound' || g === 'rft') return 'riftbound';
-  return 'yugioh';
-}
 
 function httpsGetJson(url, headers = {}, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
@@ -639,8 +631,14 @@ function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
     if (matchIdx >= 0) {
       cards[matchIdx] = {
         ...cards[matchIdx],
+        game: normalizeCanonicalGameId(cards[matchIdx].game || cards[matchIdx].gameId || enrichedVariant.gameId || 'yugioh'),
         quantity: (Number(cards[matchIdx].quantity) || 1) + deltaQty,
         finish: cards[matchIdx].finish || enrichedVariant.finish || 'Standard',
+        artVariant: cards[matchIdx].artVariant || enrichedVariant.artVariant || 'standard',
+        ...(enrichedVariant.expansionCode && !cards[matchIdx].expansionCode ? { expansionCode: enrichedVariant.expansionCode } : {}),
+        ...(enrichedVariant.collectorNumber && !cards[matchIdx].collectorNumber ? { collectorNumber: enrichedVariant.collectorNumber } : {}),
+        ...(enrichedVariant.variantId && !cards[matchIdx].variantId ? { variantId: enrichedVariant.variantId } : {}),
+        ...(enrichedVariant.passcode && !cards[matchIdx].passcode ? { passcode: enrichedVariant.passcode } : {}),
         updatedAt: new Date().toISOString()
       };
     } else {
@@ -648,10 +646,14 @@ function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
       cards.push({
         id: maxId,
         num: maxId,
-        game: enrichedVariant.gameId || 'yugioh',
+        game: normalizeCanonicalGameId(enrichedVariant.gameId || 'yugioh'),
         name: enrichedVariant.name || enrichedVariant.englishName,
         englishName: enrichedVariant.englishName || enrichedVariant.name,
         expansion: enrichedVariant.expansion || '',
+        ...(enrichedVariant.expansionCode ? { expansionCode: enrichedVariant.expansionCode } : {}),
+        ...(enrichedVariant.collectorNumber ? { collectorNumber: enrichedVariant.collectorNumber } : {}),
+        ...(enrichedVariant.variantId ? { variantId: enrichedVariant.variantId } : {}),
+        ...(enrichedVariant.passcode ? { passcode: enrichedVariant.passcode } : {}),
         code: targetCode,
         rarity: enrichedVariant.rarity || 'Rare',
         finish: enrichedVariant.finish || 'Standard',
@@ -1094,7 +1096,7 @@ async function handleScannerRequest(req, res, ctx) {
 
   // 2. Inventario 4° Livello del Compartimento Attivo
   if (urlPath === '/api/arch/inventory' && req.method === 'GET') {
-    const gameId = parsedUrl.searchParams.get('gameId') || 'yugioh';
+    const gameId = normalizeCanonicalGameId(parsedUrl.searchParams.get('gameId') || 'yugioh');
     const items = store.getEnrichedInventory(gameId);
     const compartmentValueEur = items.reduce(
       (sum, it) => sum + (getEffectiveItemUnitPrice(it) * (Number(it.quantity) || 0)),
@@ -1107,6 +1109,228 @@ async function handleScannerRequest(req, res, ctx) {
       totalCopies: items.reduce((s, i) => s + (Number(i.quantity) || 0), 0),
       items
     });
+    return true;
+  }
+
+  // 2b. Deduplica sicura one-shot dell'inventario 4° livello (con dry-run di default)
+  if (urlPath === '/api/arch/inventory/dedupe' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req);
+      const apply = payload.apply === true;
+      if (apply && !checkWriteAuth()) {
+        sendJson(res, 401, {
+          success: false,
+          error: 'Sessione 2FA richiesta per applicare la deduplica inventario.'
+        });
+        return true;
+      }
+
+      const filterGameId = payload.gameId ? normalizeCanonicalGameId(payload.gameId) : null;
+      const groupsMap = new Map();
+
+      for (const inv of Object.values(store.data.inventory || {})) {
+        if (!inv || (Number(inv.quantity) || 0) <= 0) continue;
+        const variant = store.data.variants[inv.variantId] || {};
+        const slot = store.data.expansionSlots[inv.slotId] || {};
+        const concept = store.data.concepts[inv.conceptId] || {};
+        const setObj = store.data.sets[inv.setId] || {};
+
+        const canonicalGame = normalizeCanonicalGameId(inv.gameId || variant.gameId || concept.gameId);
+        if (filterGameId && canonicalGame !== filterGameId) continue;
+
+        const nameOrConcept = String(
+          concept.canonicalName || concept.localizedNames?.it || inv.name || inv.conceptId || ''
+        )
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, ' ')
+          .trim();
+        const setOrName = String(slot.setCode || setObj.setCode || slot.setName || '').toLowerCase().trim();
+        const collectorNoZeros = String(slot.collectorNumber || '')
+          .toLowerCase()
+          .trim()
+          .replace(/^0+(?=\d)/, '');
+        const canonicalRarityOrFinish =
+          canonicalGame === 'yugioh'
+            ? fallbackCanonicalizeYgoRarity(variant.rarity || '') || String(variant.rarity || '').toLowerCase().trim()
+            : String(variant.finish || variant.rarity || '').toLowerCase().trim();
+        const artVar = String(variant.artVariant || 'standard').toLowerCase().trim() || 'standard';
+        const normLang = String(inv.language || 'Italiano (ITA)').toLowerCase().trim();
+
+        const key = [
+          canonicalGame,
+          nameOrConcept,
+          setOrName,
+          collectorNoZeros,
+          canonicalRarityOrFinish,
+          artVar,
+          normLang
+        ].join('|');
+
+        if (!groupsMap.has(key)) groupsMap.set(key, []);
+        groupsMap.get(key).push({ inv, variant, slot, canonicalGame });
+      }
+
+      const scoreRecord = ({ inv, slot, canonicalGame }) => {
+        let score = 0;
+        if (String(inv.gameId || '').toLowerCase() === canonicalGame) score += 1000;
+        if (slot.setCode && String(slot.setCode).toUpperCase() !== 'MISC') score += 500;
+        if (slot.collectorNumber && String(slot.collectorNumber) !== '001') score += 200;
+        if (inv.priceSource === 'manual') score += 50;
+        const ts = inv.updatedAt ? Date.parse(inv.updatedAt) : 0;
+        return { score, ts: Number.isFinite(ts) ? ts : 0 };
+      };
+
+      const groups = [];
+      let removedCount = 0;
+      const droppedVariantIds = new Set();
+      const droppedLegacyCodes = new Set();
+      const touchedSets = new Set();
+
+      for (const [key, records] of groupsMap.entries()) {
+        if (records.length <= 1) continue;
+
+        const sorted = records.slice().sort((a, b) => {
+          const sa = scoreRecord(a);
+          const sb = scoreRecord(b);
+          if (sb.score !== sa.score) return sb.score - sa.score;
+          return sb.ts - sa.ts;
+        });
+
+        const keeperEntry = sorted[0];
+        const dropEntries = sorted.slice(1);
+        const mergedQty = Math.max(...records.map((r) => Number(r.inv.quantity) || 0));
+
+        const manualEntry = records.find((r) => r.inv.priceSource === 'manual' && r.inv.price !== undefined && r.inv.price !== null);
+        const pricedEntry = manualEntry || records.find((r) => Number(r.inv.price) > 0);
+        const finalPrice = pricedEntry ? pricedEntry.inv.price : (keeperEntry.inv.price ?? null);
+        const finalPriceSource = manualEntry
+          ? 'manual'
+          : (pricedEntry ? (pricedEntry.inv.priceSource || null) : (keeperEntry.inv.priceSource || null));
+        const roiEntry = records.find((r) => Array.isArray(r.inv.roiSignature) && r.inv.roiSignature.length > 0);
+
+        const formatSummary = (entry) => ({
+          inventoryId: entry.inv.inventoryId,
+          variantId: entry.inv.variantId,
+          code: entry.variant.printedCode || `${entry.slot.setCode || ''}-${entry.slot.collectorNumber || ''}`,
+          qty: Number(entry.inv.quantity) || 0,
+          price: entry.inv.price ?? null,
+          priceSource: entry.inv.priceSource || null
+        });
+
+        groups.push({
+          key,
+          keep: {
+            ...formatSummary(keeperEntry),
+            qty: mergedQty,
+            price: finalPrice,
+            priceSource: finalPriceSource
+          },
+          drop: dropEntries.map(formatSummary)
+        });
+
+        removedCount += dropEntries.length;
+
+        if (apply) {
+          keeperEntry.inv.gameId = keeperEntry.canonicalGame;
+          keeperEntry.inv.quantity = mergedQty;
+          if (finalPrice !== null && finalPrice !== undefined) keeperEntry.inv.price = finalPrice;
+          if (finalPriceSource) keeperEntry.inv.priceSource = finalPriceSource;
+          if (roiEntry && !keeperEntry.inv.roiSignature) {
+            keeperEntry.inv.roiSignature = roiEntry.inv.roiSignature;
+          }
+          keeperEntry.inv.updatedAt = new Date().toISOString();
+          store._dirty.inventory.add(keeperEntry.inv.inventoryId);
+          store._dirty.deletedInventory.delete(keeperEntry.inv.inventoryId);
+          if (keeperEntry.inv.setId) touchedSets.add(keeperEntry.inv.setId);
+
+          for (const d of dropEntries) {
+            delete store.data.inventory[d.inv.inventoryId];
+            store._dirty.deletedInventory.add(d.inv.inventoryId);
+            store._dirty.inventory.delete(d.inv.inventoryId);
+            if (d.inv.setId) touchedSets.add(d.inv.setId);
+            if (d.inv.variantId && d.inv.variantId !== keeperEntry.inv.variantId) {
+              droppedVariantIds.add(d.inv.variantId);
+            }
+            if (d.variant.printedCode) {
+              droppedLegacyCodes.add(`${d.inv.inventoryId}`);
+            }
+          }
+        }
+      }
+
+      if (apply && removedCount > 0) {
+        const referencedVariants = new Set(
+          Object.values(store.data.inventory || {}).map((inv) => inv.variantId).filter(Boolean)
+        );
+        for (const vid of droppedVariantIds) {
+          if (!referencedVariants.has(vid) && store.data.variants[vid]) {
+            delete store.data.variants[vid];
+          }
+        }
+
+        for (const setId of touchedSets) {
+          if (store.data.sets[setId]) {
+            store.recomputeSetProgress(setId);
+            store._dirty.expansionProgress.add(setId);
+          }
+        }
+
+        if (ctx.getStoredPortfolio && ctx.saveAllStores) {
+          const current = ctx.getStoredPortfolio();
+          const legacyCards = Array.isArray(current.cards) ? current.cards.slice() : [];
+          const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
+          const dropVarSet = droppedVariantIds;
+          const keptLegacy = [];
+          const seenLegacyKeys = new Set();
+
+          for (const c of legacyCards) {
+            const cGame = normalizeCanonicalGameId(c.game || c.gameId || 'yugioh');
+            if (filterGameId && cGame !== filterGameId) {
+              keptLegacy.push(c);
+              continue;
+            }
+            if (c.variantId && dropVarSet.has(c.variantId)) {
+              continue;
+            }
+            const lKey = [
+              cGame,
+              String(c.englishName || c.name || '').toLowerCase().trim(),
+              String(c.expansionCode || c.code || '').toLowerCase().trim(),
+              String(c.collectorNumber || '').toLowerCase().trim().replace(/^0+(?=\d)/, ''),
+              String(c.finish || c.rarity || '').toLowerCase().trim(),
+              String(c.artVariant || 'standard').toLowerCase().trim(),
+              String(c.language || 'Italiano (ITA)').toLowerCase().trim()
+            ].join('|');
+            if (seenLegacyKeys.has(lKey)) {
+              continue;
+            }
+            seenLegacyKeys.add(lKey);
+            keptLegacy.push({ ...c, game: cGame });
+          }
+
+          const saved = await ctx.saveAllStores(keptLegacy, wants, new Date().toLocaleString('it-IT'), {
+            forceReplace: true,
+            allowShrink: true
+          });
+          if (saved?.tursoSynced !== false) {
+            await store.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+          }
+        }
+
+        await store.save();
+        await store.flushSave();
+      }
+
+      sendJson(res, 200, {
+        success: true,
+        apply,
+        totalGroupsWithDuplicates: groups.length,
+        removedCount,
+        groups
+      });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
     return true;
   }
 
@@ -2151,10 +2375,12 @@ async function handleScannerRequest(req, res, ctx) {
     try {
       const payload = await readJsonBody(req);
       const {
+        clientOpId = null,
         inventoryId,
         id,
         key,
         variantId,
+        slotId = null,
         cardId,
         name,
         setCode,
@@ -2187,6 +2413,16 @@ async function handleScannerRequest(req, res, ctx) {
         priceSource = null
       } = payload;
 
+      if (clientOpId && store.hasProcessedOpId(clientOpId)) {
+        sendJson(res, 200, {
+          success: true,
+          deduplicated: true,
+          tursoSynced: true,
+          clientOpId: String(clientOpId)
+        });
+        return true;
+      }
+
       if (!variantId && !inventoryId && !id && !key && !name && !cardId) {
         sendJson(res, 400, { success: false, error: 'Identificativo carta o variantId mancante' });
         return true;
@@ -2195,10 +2431,8 @@ async function handleScannerRequest(req, res, ctx) {
       const rawDelta = deltaQty !== undefined ? deltaQty : (delta !== undefined ? delta : 1);
       const numDelta = Number(rawDelta) || 0;
       const norm = (v) => String(v || '').trim().toLowerCase();
-      const normGame = (g) => {
-        const n = norm(g);
-        return !n || n === 'ygo' ? 'yugioh' : n;
-      };
+      const normGame = (g) => normalizeCanonicalGameId(g);
+      const canonicalGameId = normalizeCanonicalGameId(gameId);
 
       const findLegacyCardIndex = (cardsList) => {
         const targetId = inventoryId || id || key;
@@ -2276,15 +2510,20 @@ async function handleScannerRequest(req, res, ctx) {
           id,
           key,
           variantId,
+          slotId,
+          code: code || setCode,
           cardId,
           name,
           setCode: setCode || code,
           rarity,
+          finish,
+          artVariant,
           edition,
           language,
-          gameId
+          gameId: canonicalGameId
         });
 
+        let storeOk = true;
         if (existingInv) {
           existingInv.price = finalPrice;
           existingInv.priceSource = finalSource;
@@ -2307,7 +2546,8 @@ async function handleScannerRequest(req, res, ctx) {
             }
           }
           await store.save();
-          await store.flushSave();
+          const storeFlush = await store.flushSave();
+          storeOk = storeFlush?.ok !== false;
         }
 
         // Sincronizza sempre su Turso legacy portfolio (tabella cards)
@@ -2330,14 +2570,24 @@ async function handleScannerRequest(req, res, ctx) {
             });
             tursoSynced = saved?.tursoSynced !== false;
             tursoError = saved?.tursoError || null;
+            if (tursoSynced && typeof store.markLegacySynced === 'function') {
+              await store.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+            }
           }
+        }
+
+        const finalSynced = Boolean(storeOk && tursoSynced);
+        if (clientOpId && finalSynced) {
+          store.recordProcessedOpId(clientOpId);
+          await store.save();
+          await store.flushSave();
         }
 
         sendJson(res, 200, {
           success: true,
           price: finalPrice,
           priceSource: finalSource,
-          tursoSynced,
+          tursoSynced: finalSynced,
           ...(tursoError ? { tursoError } : {})
         });
         return true;
@@ -2350,22 +2600,28 @@ async function handleScannerRequest(req, res, ctx) {
           id,
           key,
           variantId,
+          slotId,
+          code: code || setCode,
           cardId,
           name,
           setCode: setCode || code,
           rarity,
+          finish,
+          artVariant,
           edition,
           language,
-          gameId
+          gameId: canonicalGameId
         });
 
         let updatedInv = null;
+        let storeOk = true;
         if (existingInv) {
           updatedInv = store.updateInventoryLanguage(existingInv, {
             language: newLanguage,
             code: newCode || code || setCode
           });
-          await store.flushSave();
+          const storeFlush = await store.flushSave();
+          storeOk = storeFlush?.ok !== false;
         }
 
         const current = ctx.getStoredPortfolio ? ctx.getStoredPortfolio() : { cards: [], wants: [] };
@@ -2388,6 +2644,9 @@ async function handleScannerRequest(req, res, ctx) {
             forceReplace: true,
             allowShrink: false
           });
+          if (saved?.tursoSynced !== false && typeof store.markLegacySynced === 'function') {
+            await store.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+          }
         }
 
         if (!updatedInv && !updatedLegacy) {
@@ -2395,9 +2654,16 @@ async function handleScannerRequest(req, res, ctx) {
           return true;
         }
 
+        const finalSynced = Boolean(storeOk && (saved ? saved.tursoSynced !== false : true));
+        if (clientOpId && finalSynced) {
+          store.recordProcessedOpId(clientOpId);
+          await store.save();
+          await store.flushSave();
+        }
+
         sendJson(res, 200, {
           success: true,
-          tursoSynced: saved ? saved.tursoSynced !== false : true,
+          tursoSynced: finalSynced,
           ...(saved?.tursoError ? { tursoError: saved.tursoError } : {}),
           inventoryItem: updatedInv || updatedLegacy
         });
@@ -2515,12 +2781,16 @@ async function handleScannerRequest(req, res, ctx) {
           }
 
           await store.save();
-          await store.flushSave();
+          const storeFlush = await store.flushSave();
+          const storeOk = storeFlush?.ok !== false;
 
           const commonMeta = {
             name: concept.localizedNames?.it || concept.canonicalName,
             englishName: concept.canonicalName,
             expansion: slot.setName,
+            expansionCode: slot.setCode || '',
+            collectorNumber: slot.collectorNumber || '',
+            passcode: concept.passcode || '',
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge
           };
@@ -2531,6 +2801,13 @@ async function handleScannerRequest(req, res, ctx) {
               ])
             : await syncVariantToLegacyStores(ctx, { ...newVar, ...commonMeta }, language, 0);
 
+          const finalSynced = Boolean(storeOk && legacySync.tursoSynced);
+          if (clientOpId && finalSynced) {
+            store.recordProcessedOpId(clientOpId);
+            await store.save();
+            await store.flushSave();
+          }
+
           metaDeckRepository.invalidateRankingCache(oldVar.gameId);
           sendJson(res, 200, {
             success: true,
@@ -2539,7 +2816,7 @@ async function handleScannerRequest(req, res, ctx) {
             artVariant: newVar.artVariant,
             priceCache: newVar.priceCache,
             externalIds: newVar.externalIds,
-            tursoSynced: legacySync.tursoSynced,
+            tursoSynced: finalSynced,
             ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
             ...(commitRes || {})
           });
@@ -2607,7 +2884,8 @@ async function handleScannerRequest(req, res, ctx) {
           deltaQty: numDelta || 1,
           roiSignature
         });
-        await store.flushSave();
+        const storeFlush = await store.flushSave();
+        const storeOk = storeFlush?.ok !== false;
 
         const concept = store.data.concepts[variantObj.conceptId] || {};
         const slot = store.data.expansionSlots[variantObj.slotId] || {};
@@ -2618,6 +2896,9 @@ async function handleScannerRequest(req, res, ctx) {
             name: concept.localizedNames?.it || concept.canonicalName,
             englishName: concept.canonicalName,
             expansion: slot.setName,
+            expansionCode: slot.setCode || '',
+            collectorNumber: slot.collectorNumber || '',
+            passcode: concept.passcode || '',
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge
           },
@@ -2625,12 +2906,19 @@ async function handleScannerRequest(req, res, ctx) {
           numDelta || 1
         );
 
+        const finalSynced = Boolean(storeOk && legacySync.tursoSynced);
+        if (clientOpId && finalSynced) {
+          store.recordProcessedOpId(clientOpId);
+          await store.save();
+          await store.flushSave();
+        }
+
         metaDeckRepository.invalidateRankingCache(variantObj.gameId);
         const archetypeHint = buildLightweightArchetypeHint(store, concept, variantObj.gameId);
 
         sendJson(res, 200, {
           success: true,
-          tursoSynced: legacySync.tursoSynced,
+          tursoSynced: finalSynced,
           ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
           ...commitRes,
           archetypeHint
@@ -2638,19 +2926,23 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
-      // Ricerca progressiva tollerante sull'inventario utente (a: id/variantId/key, b: match esatto, c: match rilassato senza language/edition)
+      // Ricerca progressiva tollerante sull'inventario utente (a: id/variantId/key, b: match esatto, c: match rilassato, d: match fisico)
       const existingInv = store.findInventoryItem({
         inventoryId,
         id,
         key,
         variantId,
+        slotId,
+        code: code || setCode,
         cardId,
         name,
         setCode: setCode || code,
         rarity,
+        finish,
+        artVariant,
         edition,
         language,
-        gameId
+        gameId: canonicalGameId
       });
 
       if (existingInv) {
@@ -2658,7 +2950,8 @@ async function handleScannerRequest(req, res, ctx) {
           deltaQty: numDelta,
           roiSignature
         });
-        await store.flushSave();
+        const storeFlush = await store.flushSave();
+        const storeOk = storeFlush?.ok !== false;
 
         const concept = store.data.concepts[existingInv.conceptId] || {};
         const slot = store.data.expansionSlots[existingInv.slotId] || {};
@@ -2667,8 +2960,11 @@ async function handleScannerRequest(req, res, ctx) {
           ctx,
           {
             ...catVariant,
-            gameId: existingInv.gameId || catVariant.gameId || gameId || 'yugioh',
+            gameId: normalizeCanonicalGameId(existingInv.gameId || catVariant.gameId || canonicalGameId),
             printedCode: catVariant.printedCode || existingInv.code || code || setCode || '',
+            expansionCode: slot.setCode || '',
+            collectorNumber: slot.collectorNumber || '',
+            passcode: concept.passcode || '',
             rarity: catVariant.rarity || existingInv.rarity || rarity || 'Common',
             finish: catVariant.finish || existingInv.finish || 'Standard',
             edition: catVariant.edition || existingInv.edition || edition || '1st Edition',
@@ -2682,6 +2978,13 @@ async function handleScannerRequest(req, res, ctx) {
           numDelta
         );
 
+        const finalSynced = Boolean(storeOk && legacySync.tursoSynced);
+        if (clientOpId && finalSynced) {
+          store.recordProcessedOpId(clientOpId);
+          await store.save();
+          await store.flushSave();
+        }
+
         if (existingInv.gameId) {
           metaDeckRepository.invalidateRankingCache(existingInv.gameId);
         }
@@ -2691,7 +2994,7 @@ async function handleScannerRequest(req, res, ctx) {
 
         sendJson(res, 200, {
           success: true,
-          tursoSynced: legacySync.tursoSynced,
+          tursoSynced: finalSynced,
           ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
           ...commitRes,
           archetypeHint
@@ -2722,9 +3025,18 @@ async function handleScannerRequest(req, res, ctx) {
           forceReplace: true,
           allowShrink: numDelta < 0
         });
+        const tursoSynced = saved?.tursoSynced !== false;
+        if (tursoSynced && typeof store.markLegacySynced === 'function') {
+          await store.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+        }
+        if (clientOpId && tursoSynced) {
+          store.recordProcessedOpId(clientOpId);
+          await store.save();
+          await store.flushSave();
+        }
         sendJson(res, 200, {
           success: true,
-          tursoSynced: saved?.tursoSynced !== false,
+          tursoSynced,
           ...(saved?.tursoError ? { tursoError: saved.tursoError } : {}),
           inventoryItem: updatedItem
         });
@@ -2734,7 +3046,7 @@ async function handleScannerRequest(req, res, ctx) {
       // Se ancora non esiste e delta > 0 con dati carta completi nel body, crea la voce in inventario
       const resolvedCode = setCode || code || '';
       if (numDelta > 0 && (name || cardId) && resolvedCode) {
-        const resolvedGame = normGame(gameId);
+        const resolvedGame = canonicalGameId;
         const up = store.upsertCatalogChain({
           game: resolvedGame,
           name: name || cardId,
@@ -2762,7 +3074,8 @@ async function handleScannerRequest(req, res, ctx) {
           deltaQty: numDelta,
           roiSignature
         });
-        await store.flushSave();
+        const storeFlush = await store.flushSave();
+        const storeOk = storeFlush?.ok !== false;
 
         const concept = store.data.concepts[createdVariant.conceptId] || {};
         const slot = store.data.expansionSlots[createdVariant.slotId] || {};
@@ -2773,6 +3086,9 @@ async function handleScannerRequest(req, res, ctx) {
             name: concept.localizedNames?.it || concept.canonicalName || name,
             englishName: concept.canonicalName || name,
             expansion: slot.setName || expansion || '',
+            expansionCode: slot.setCode || '',
+            collectorNumber: slot.collectorNumber || '',
+            passcode: concept.passcode || '',
             imageUrl: concept.imageUrl || imageUrl || '',
             imageUrlLarge: concept.imageUrlLarge || imageUrlLarge || ''
           },
@@ -2780,11 +3096,18 @@ async function handleScannerRequest(req, res, ctx) {
           numDelta
         );
 
+        const finalSynced = Boolean(storeOk && legacySync.tursoSynced);
+        if (clientOpId && finalSynced) {
+          store.recordProcessedOpId(clientOpId);
+          await store.save();
+          await store.flushSave();
+        }
+
         metaDeckRepository.invalidateRankingCache(resolvedGame);
         sendJson(res, 200, {
           success: true,
           created: true,
-          tursoSynced: legacySync.tursoSynced,
+          tursoSynced: finalSynced,
           ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
           ...commitRes
         });
@@ -2933,4 +3256,4 @@ async function handleScannerRequest(req, res, ctx) {
   return true;
 }
 
-module.exports = { handleScannerRequest, getLanIpAddresses, getStore, hydrateGeminiKeyFromDb };
+module.exports = { handleScannerRequest, getLanIpAddresses, getStore, hydrateGeminiKeyFromDb, normalizeCanonicalGameId };

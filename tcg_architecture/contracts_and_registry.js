@@ -192,8 +192,25 @@ const MtgCompartment = {
     defaultBinderGrid: '3x3',
     isSecretSlot: (s) => Number(String(s.collectorNumber || '').replace(/\D/g, '')) > Number(s.baseSetSize || 999),
     parseSetCode: (rawCode) => {
-      const parts = String(rawCode || '').toUpperCase().trim().split(/[-\s•·]+/);
-      return { setCode: parts[0] || 'MTG', languageIso: null, collectorNumber: parts[1] || '001' };
+      const upper = String(rawCode || '').toUpperCase().trim();
+      if (!upper) return { setCode: '', languageIso: null, collectorNumber: '' };
+      const parts = upper.split(/[-\s•·]+/).filter(Boolean);
+      const langSet = new Set(['IT', 'EN', 'FR', 'DE', 'ES', 'PT', 'JP', 'JA', 'KO']);
+      if (parts.length >= 3 && langSet.has(parts[1])) {
+        const langMap = { IT: 'it', EN: 'en', FR: 'fr', DE: 'de', ES: 'es', PT: 'pt', JP: 'ja', JA: 'ja', KO: 'ko' };
+        return {
+          setCode: parts[0],
+          languageIso: langMap[parts[1]] || null,
+          collectorNumber: parts[2]
+        };
+      }
+      if (parts.length >= 2) {
+        return { setCode: parts[0], languageIso: null, collectorNumber: parts[1] };
+      }
+      if (/^\d+[A-Z]?$/.test(parts[0]) || parts[0].includes('/')) {
+        return { setCode: '', languageIso: null, collectorNumber: parts[0] };
+      }
+      return { setCode: parts[0] || '', languageIso: null, collectorNumber: '' };
     }
   },
   deckValidator: { mainMin: 60, mainMax: 100, extraMax: 0, sideMax: 15, maxCopiesPerConcept: 4 },
@@ -259,8 +276,28 @@ const PokemonCompartment = {
       return m ? Number(m[1]) > Number(m[2]) : /secret|illustration|hyper|gold/i.test(s.rarity || '');
     },
     parseSetCode: (rawCode) => {
-      const parts = String(rawCode || '').toUpperCase().trim().split(/[\s-]+/);
-      return { setCode: parts[0] || 'PKM', languageIso: null, collectorNumber: parts[1] || '001' };
+      const upper = String(rawCode || '').toUpperCase().trim();
+      if (!upper) return { setCode: '', languageIso: null, collectorNumber: '' };
+      if (/^[A-Z]{0,4}\d{1,4}\/[A-Z]{0,4}\d{1,4}$/.test(upper)) {
+        return { setCode: '', languageIso: null, collectorNumber: upper };
+      }
+      const parts = upper.split(/[\s-]+/).filter(Boolean);
+      const langSet = new Set(['IT', 'EN', 'FR', 'DE', 'ES', 'PT', 'JP', 'JA', 'KO']);
+      if (parts.length >= 3 && langSet.has(parts[1])) {
+        const langMap = { IT: 'it', EN: 'en', FR: 'fr', DE: 'de', ES: 'es', PT: 'pt', JP: 'ja', JA: 'ja', KO: 'ko' };
+        return {
+          setCode: parts[0],
+          languageIso: langMap[parts[1]] || null,
+          collectorNumber: parts.slice(2).join('-')
+        };
+      }
+      if (parts.length >= 2) {
+        return { setCode: parts[0], languageIso: null, collectorNumber: parts.slice(1).join('-') };
+      }
+      if (/^\d+[A-Z]?$/.test(parts[0]) || parts[0].includes('/')) {
+        return { setCode: '', languageIso: null, collectorNumber: parts[0] };
+      }
+      return { setCode: parts[0] || '', languageIso: null, collectorNumber: '' };
     }
   },
   deckValidator: { mainMin: 60, mainMax: 60, extraMax: 0, sideMax: 0, maxCopiesPerConcept: 4 },

@@ -2695,7 +2695,7 @@ const server = http.createServer(async (req, res) => {
           const cmName = cmMatch[3].replace(/-/g, ' ');
           
           let gameMapped = "yugioh";
-          if (cmGame.includes('magic')) gameMapped = "magic";
+          if (cmGame.includes('magic')) gameMapped = "mtg";
           if (cmGame.includes('pokemon')) gameMapped = "pokemon";
 
           let langCode = payload.language || "Italiano (ITA)";
@@ -2753,7 +2753,7 @@ const server = http.createServer(async (req, res) => {
         if (bpData.game_id === 4) game = "yugioh";
         else if (bpData.game_id === 5) game = "pokemon";
         else if (bpData.game_id === 22) game = "riftbound";
-        else if (bpData.game_id === 1) game = "magic";
+        else if (bpData.game_id === 1) game = "mtg";
 
         const expansions = await getAllExpansions();
         const exp = expansions.find(e => e.id === expId);
@@ -2954,6 +2954,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  async function markScannerStoreLegacySynced(saved) {
+    if (!saved || saved.tursoSynced === false || saved.rejectedStale) return;
+    try {
+      const scannerStore = await getScannerStore({
+        ROOT_DIR,
+        getStoredPortfolio,
+        saveAllStores
+      });
+      if (scannerStore && typeof scannerStore.markLegacySynced === 'function') {
+        await scannerStore.markLegacySynced(0, saved.lastUpdated, saved.lastUpdatedIso);
+      }
+    } catch (syncMarkErr) {
+      console.warn('[4-Level Sync] Errore aggiornamento legacyLastUpdatedIso:', syncMarkErr.message);
+    }
+  }
+
   // API: Batch Multi-Marketplace Sync for All Cards
   if (req.url === '/api/marketplaces/sync-all' && req.method === 'POST') {
     let body = '';
@@ -2995,6 +3011,7 @@ const server = http.createServer(async (req, res) => {
           clientLastUpdatedIso: payload.lastUpdatedIso,
           clientVersion: payload.version
         });
+        await markScannerStoreLegacySynced(saved);
 
         console.log(`[Multi-Marketplace Sync] Completato! ${updatedCards.length} carte arricchite con immagini e mercati.`);
 
@@ -3092,6 +3109,7 @@ const server = http.createServer(async (req, res) => {
           clientLastUpdatedIso: payload.lastUpdatedIso,
           clientVersion: payload.version
         });
+        await markScannerStoreLegacySynced(saved);
 
         console.log(`[CardTrader Live Sync] Completato con successo! File CSV e database aggiornati.`);
 
@@ -3155,6 +3173,7 @@ const server = http.createServer(async (req, res) => {
           clientLastUpdatedIso: payload.lastUpdatedIso,
           clientVersion: payload.version
         });
+        await markScannerStoreLegacySynced(saved);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
