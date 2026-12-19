@@ -49,6 +49,7 @@ const {
   runDynamicDeckGapAnalysis
 } = require('./tcg_architecture/meta_synergy_engine');
 const metaDeckRepository = require('./tcg_architecture/meta_deck_repository');
+const riftboundDotggService = require('./tcg_architecture/riftbound_dotgg_service');
 
 /**
  * Hook leggero sincrono (zero latenza di rete): ricava l'archetipo della carta dalla cache 24h
@@ -769,7 +770,7 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
   }
 }
 
-const PRICING_LOGIC_VERSION = 5;
+const PRICING_LOGIC_VERSION = 6;
 
 function fallbackCanonicalizeYgoRarity(str) {
   const raw = String(str || '').trim().toLowerCase();
@@ -860,6 +861,9 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
     priceSource: null,
     finishFallback: null,
     scryfallId: null,
+    dotggId: null,
+    dotggCmPrice: 0,
+    dotggCmFoilPrice: 0,
     mechanics: null,
     images: null
   };
@@ -1030,6 +1034,42 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
       }
     } catch (err) {
       console.error(`[CT_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
+    }
+  } else if (gameId === 'riftbound') {
+    try {
+      const catalog = await riftboundDotggService.getCatalog();
+      const dotggCard = riftboundDotggService.findCardByInventoryItem(
+        {
+          name: concept?.localizedNames?.it || '',
+          englishName: engName,
+          canonicalName: engName,
+          code: printedCode,
+          printedCode,
+          externalIds: variant?.externalIds || {}
+        },
+        catalog
+      );
+      if (dotggCard) {
+        const rbPrice = riftboundDotggService.extractRiftboundPriceByFinish(dotggCard, variant?.finish || finish);
+        const rbPriceSource = rbPrice.isEstimate ? 'dotgg_usd_est' : 'dotgg_cm';
+        result.dotggId = dotggCard.id || null;
+        result.dotggCmPrice = Number(dotggCard.cmPrice || 0);
+        result.dotggCmFoilPrice = Number(dotggCard.cmFoilPrice || 0);
+        if (dotggCard.imageUrl) {
+          result.images = { imageUrl: dotggCard.imageUrl, imageUrlLarge: dotggCard.imageUrl };
+        }
+        if (rbPrice.unitPrice > 0) {
+          result.cmTrend = rbPrice.unitPrice;
+          result.cmMin = rbPrice.unitPrice;
+          result.cmIsEstimate = rbPrice.isEstimate;
+          result.priceSource = rbPriceSource;
+          result.source = result.source ? `${result.source}+${rbPriceSource}` : rbPriceSource;
+        } else if (!result.source) {
+          result.source = 'dotgg_meta';
+        }
+      }
+    } catch (err) {
+      console.error(`[DOTGG_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
     }
   }
 
@@ -1630,11 +1670,21 @@ async function handleScannerRequest(req, res, ctx) {
               bpDebug: live.bpDebug
             });
           }
-          console.log(
-            `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" expMatched="${live.bpDebug?.expMatched || '-'}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
-          );
+          if (gameId === 'riftbound') {
+            console.log(
+              `[PRICE_TRACE] gameId=riftbound dotggId=${live.dotggId || 'none'} finish=${variant.finish || ''} cmPrice=${live.dotggCmPrice || 0} cmFoilPrice=${live.dotggCmFoilPrice || 0} finalPrice=${nextMarketAvg} priceSource=${live.priceSource || (nextCtTrend > 0 ? 'cardtrader' : 'none')}`
+            );
+          } else {
+            console.log(
+              `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" expMatched="${live.bpDebug?.expMatched || '-'}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
+            );
+          }
 
           if (live.source || isResetMode) {
+            const resolvedPriceSource =
+              gameId === 'riftbound' && nextCtTrend === 0 && live.priceSource
+                ? live.priceSource
+                : (live.priceSource && nextCtTrend === 0 ? live.priceSource : undefined);
             variant.priceCache = {
               cmMin: nextCmMin,
               cmTrend: nextCmTrend,
@@ -1644,6 +1694,7 @@ async function handleScannerRequest(req, res, ctx) {
               ctConfidence: live.ctConfidence || 'none',
               ebTrend: nextEbTrend,
               marketAvgEur: nextMarketAvg,
+              ...(resolvedPriceSource ? { priceSource: resolvedPriceSource } : {}),
               pricingVersion: PRICING_LOGIC_VERSION,
               ...(priceWarning ? { priceWarning } : {}),
               updatedAt: new Date().toISOString(),
@@ -1655,7 +1706,26 @@ async function handleScannerRequest(req, res, ctx) {
             } else if (isResetMode) {
               delete nextExtIds.cardtraderBlueprintId;
             }
+            if (gameId === 'riftbound' && live.dotggId) {
+              nextExtIds.dotggId = live.dotggId;
+            }
             variant.externalIds = nextExtIds;
+
+            if (gameId === 'riftbound' && concept && concept.conceptId && live.images?.imageUrl) {
+              let conceptDirty = false;
+              if (!concept.imageUrl) {
+                concept.imageUrl = live.images.imageUrl;
+                conceptDirty = true;
+              }
+              if (!concept.imageUrlLarge) {
+                concept.imageUrlLarge = live.images.imageUrlLarge || live.images.imageUrl;
+                conceptDirty = true;
+              }
+              if (conceptDirty) {
+                store._dirty.concepts.add(concept.conceptId);
+              }
+            }
+
             it.price = nextMarketAvg;
             store._dirty.variants.add(variant.variantId);
             updatedCount++;

@@ -9,6 +9,8 @@ const crypto = require('crypto');
 const dbClient = require('./db/client');
 const metaDeckRepository = require('./tcg_architecture/meta_deck_repository');
 const { handleScannerRequest, getLanIpAddresses, hydrateGeminiKeyFromDb, getStore: getScannerStore } = require('./scanner_routes');
+const { handleRiftboundRequest } = require('./riftbound_deck_routes');
+const { handleMtgRequest } = require('./mtg_deck_routes');
 
 const PORT = process.env.PORT || 3000;
 const ROOT_DIR = __dirname;
@@ -3337,6 +3339,30 @@ const server = http.createServer(async (req, res) => {
       getExpansionBlueprints,
       getCardTraderGameId,
       listCardTraderPrintVariants,
+      getStoredPortfolio,
+      saveAllStores
+    });
+    if (handled || res.headersSent) return;
+  }
+
+  // API: Riftbound Deck & Meta Routes (/api/riftbound/*)
+  if (req.url && req.url.startsWith('/api/riftbound/')) {
+    const handled = await handleRiftboundRequest(req, res, {
+      ROOT_DIR,
+      PORT,
+      getScannerStore,
+      getStoredPortfolio,
+      saveAllStores
+    });
+    if (handled || res.headersSent) return;
+  }
+
+  // API: MTG Commander Meta & Deck Routes (/api/mtg/*)
+  if (req.url && req.url.startsWith('/api/mtg/')) {
+    const handled = await handleMtgRequest(req, res, {
+      ROOT_DIR,
+      PORT,
+      getScannerStore,
       getStoredPortfolio,
       saveAllStores
     });
