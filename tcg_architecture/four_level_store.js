@@ -345,7 +345,8 @@ class FourLevelCatalogStore {
       oracleText: raw.desc || raw.oracleText || existingConcept.oracleText || '',
       imageUrl: String(raw.imageUrl || existingConcept.imageUrl || '').replace(/^http:\/\//i, 'https://'),
       imageUrlLarge: String(raw.imageUrlLarge || existingConcept.imageUrlLarge || raw.imageUrl || '').replace(/^http:\/\//i, 'https://'),
-      legality: existingConcept.legality || 'Unlimited'
+      legality: existingConcept.legality || 'Unlimited',
+      ...((raw.mechanics || existingConcept.mechanics) ? { mechanics: raw.mechanics || existingConcept.mechanics } : {})
     };
 
     // Set Metadata (con printedTotal per la query Livello 2 su Frazione X/Y!)
@@ -437,11 +438,22 @@ class FourLevelCatalogStore {
       priceCache: {
         cmMin,
         cmTrend,
+        ...(raw.cmIsEstimate !== undefined || existingVar.priceCache?.cmIsEstimate !== undefined
+          ? { cmIsEstimate: Boolean(raw.cmIsEstimate ?? existingVar.priceCache?.cmIsEstimate) }
+          : {}),
         ctMin,
         ctTrend,
         ebTrend,
         marketAvgEur:
-          [cmTrend, ctTrend, ebTrend].filter((p) => p > 0).reduce((a, b, _, arr) => a + b / arr.length, 0) || 0,
+          raw.marketAvgEur !== undefined
+            ? Number(raw.marketAvgEur) || 0
+            : ([cmTrend, ctTrend, ebTrend].filter((p) => p > 0).reduce((a, b, _, arr) => a + b / arr.length, 0) || 0),
+        ...(raw.priceSource || existingVar.priceCache?.priceSource
+          ? { priceSource: raw.priceSource || existingVar.priceCache?.priceSource }
+          : {}),
+        ...(raw.finishFallback || existingVar.priceCache?.finishFallback
+          ? { finishFallback: raw.finishFallback || existingVar.priceCache?.finishFallback }
+          : {}),
         pricingVersion: Number(raw.pricingVersion ?? existingVar.priceCache?.pricingVersion ?? 2),
         updatedAt: new Date().toISOString(),
         ttlExpiresAt: Date.now() + PRICE_TTL_MS
@@ -1066,6 +1078,10 @@ class FourLevelCatalogStore {
           artVariant: variant.artVariant || 'standard',
           visualHint: variant.visualHint || '',
           externalIds: variant.externalIds || {},
+          ...(concept.mechanics ? { mechanics: concept.mechanics } : {}),
+          ...(variant.priceCache?.priceSource ? { priceSource: variant.priceCache.priceSource } : {}),
+          ...(variant.priceCache?.cmIsEstimate !== undefined ? { cmIsEstimate: Boolean(variant.priceCache.cmIsEstimate) } : {}),
+          ...(variant.priceCache?.finishFallback ? { finishFallback: variant.priceCache.finishFallback } : {}),
           price:
             Number(
               variant.priceCache?.marketAvgEur ||

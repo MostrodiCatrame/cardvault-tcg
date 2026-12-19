@@ -2355,7 +2355,9 @@ function fetchJustTcgPrice(card, apiKey) {
 
 // Combined Multi-Marketplace Sync
 async function fetchMultiMarketplaceCard(card, justTcgKey) {
-  const ygoRes = await fetchYgoProDeck(card);
+  const rawGame = String(card?.gameId || card?.game || 'yugioh').trim().toLowerCase();
+  const isYugioh = rawGame === 'yugioh' || rawGame === 'yu-gi-oh' || rawGame === 'ygo';
+  const ygoRes = isYugioh ? await fetchYgoProDeck(card) : { success: false };
   let updated = { ...card };
   let logItem = {
     cardName: card.name,

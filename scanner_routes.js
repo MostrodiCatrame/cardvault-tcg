@@ -34,6 +34,12 @@ const {
   formatMtgFinishLabel,
   normalizeMtgCollectorNumber
 } = require('./scanner_engine');
+const {
+  fetchScryfallCollection,
+  extractScryfallPriceByFinish,
+  extractScryfallImages: extractMtgScryfallImages,
+  extractScryfallMechanics
+} = require('./tcg_architecture/mtg_scryfall_service');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { FourLevelCatalogStore, inferFinishFromRarity, normalizeCanonicalGameId } = require('./tcg_architecture/four_level_store');
 const {
@@ -763,7 +769,7 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
   }
 }
 
-const PRICING_LOGIC_VERSION = 4;
+const PRICING_LOGIC_VERSION = 5;
 
 function fallbackCanonicalizeYgoRarity(str) {
   const raw = String(str || '').trim().toLowerCase();
@@ -850,19 +856,21 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
     blueprintNum: '',
     blueprintTitle: '',
     bpDebug: null,
-    source: null
+    source: null,
+    priceSource: null,
+    finishFallback: null,
+    scryfallId: null,
+    mechanics: null,
+    images: null
   };
   const engName = String(concept?.canonicalName || concept?.localizedNames?.it || '').trim();
   const printedCode = String(variant?.printedCode || '').trim().toUpperCase();
   const rarity = String(variant?.rarity || '').trim();
   const finish = String(variant?.finish || '').trim().toLowerCase();
-  const isEtched = finish.includes('etched');
-  const isNonFoil = finish.includes('non-foil') || finish.includes('nonfoil') || finish.includes('normale');
-  const isFoil = !isNonFoil && !isEtched && (finish.includes('foil') || (!finish && /secret|ultra|super|starlight|ghost|ultimate|collector|foil/i.test(rarity)));
   const canonRarity = typeof ctx.canonicalizeYgoRarity === 'function' ? ctx.canonicalizeYgoRarity : fallbackCanonicalizeYgoRarity;
 
-  // 1. CardTrader (se token configurato)
-  if (typeof ctx.getCardTraderToken === 'function' && ctx.getCardTraderToken() && typeof ctx.fetchCardTraderPrice === 'function') {
+  // 1. CardTrader (se token configurato, escluso MTG che usa solo Scryfall)
+  if (gameId !== 'mtg' && typeof ctx.getCardTraderToken === 'function' && ctx.getCardTraderToken() && typeof ctx.fetchCardTraderPrice === 'function') {
     try {
       const ygoNorm = gameId === 'yugioh' ? normalizeYgoSetCodeToEn(printedCode) : null;
       const ctRes = await ctx.fetchCardTraderPrice({
@@ -979,23 +987,21 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
       if (!scry && engName) {
         scry = await fetchScryfallJson(`https://api.scryfall.com/cards/named?exact=${encodeURIComponent(engName)}`);
       }
-      if (scry?.prices) {
-        const eurRaw = isEtched
-          ? (scry.prices.eur_etched || scry.prices.eur_foil || scry.prices.eur)
-          : isFoil
-            ? (scry.prices.eur_foil || scry.prices.eur)
-            : (scry.prices.eur || scry.prices.eur_foil);
-        const usdRaw = isEtched
-          ? (scry.prices.usd_etched || scry.prices.usd_foil || scry.prices.usd)
-          : isFoil
-            ? (scry.prices.usd_foil || scry.prices.usd)
-            : (scry.prices.usd || scry.prices.usd_foil);
-        const pEur = Number(eurRaw) > 0 ? Number(eurRaw) : (Number(usdRaw) > 0 ? Number((Number(usdRaw) * 0.92).toFixed(2)) : 0);
-        if (pEur > 0) {
-          result.cmTrend = pEur;
-          result.cmMin = pEur;
-          result.source = result.source ? `${result.source}+scryfall` : 'scryfall';
-        }
+      if (scry) {
+        const scryPrice = extractScryfallPriceByFinish(scry, variant?.finish || finish);
+        const scryPriceSource = scryPrice.isEstimate ? 'scryfall_usd_est' : 'scryfall_eur';
+        result.cmTrend = scryPrice.unitPrice;
+        result.cmMin = scryPrice.unitPrice;
+        result.ctMin = 0;
+        result.ctTrend = 0;
+        result.ebTrend = 0;
+        result.cmIsEstimate = scryPrice.isEstimate;
+        result.finishFallback = scryPrice.finishFallback;
+        result.priceSource = scryPriceSource;
+        result.source = scryPriceSource;
+        result.scryfallId = scry.id || scryfallId || null;
+        result.mechanics = extractScryfallMechanics(scry);
+        result.images = extractMtgScryfallImages(scry);
       }
     } catch (err) {
       console.error(`[CT_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
@@ -1423,6 +1429,34 @@ async function handleScannerRequest(req, res, ctx) {
       const legacyToSync = [];
       const traceFailures = [];
 
+      let mtgBatchById = null;
+      let mtgBatchBySetCol = null;
+      let mtgBatchByName = null;
+      if (gameId === 'mtg' && toProcess.length > 0) {
+        const batchDescriptors = toProcess.map(({ variant }) => {
+          const concept = store.data.concepts[variant.conceptId] || {};
+          const slot = store.data.expansionSlots[variant.slotId] || {};
+          const normCol = normalizeMtgCollectorNumber(slot.collectorNumber || '');
+          return {
+            scryfallId: variant.externalIds?.scryfallId || null,
+            set: slot.setCode || '',
+            collector_number: normCol.normalized || slot.collectorNumber || '',
+            name: concept.canonicalName || concept.localizedNames?.it || ''
+          };
+        });
+        const collRes = await fetchScryfallCollection(batchDescriptors);
+        mtgBatchById = new Map();
+        mtgBatchBySetCol = new Map();
+        mtgBatchByName = new Map();
+        for (const sc of collRes.data || []) {
+          if (sc.id) mtgBatchById.set(String(sc.id).toLowerCase(), sc);
+          if (sc.set && sc.collector_number) {
+            mtgBatchBySetCol.set(`${String(sc.set).toLowerCase()}|${String(sc.collector_number).toLowerCase()}`, sc);
+          }
+          if (sc.name) mtgBatchByName.set(String(sc.name).toLowerCase(), sc);
+        }
+      }
+
       for (const { it, variant, staleVersion } of toProcess) {
         if (Date.now() > deadlineMs) {
           stoppedByBudget = true;
@@ -1437,6 +1471,130 @@ async function handleScannerRequest(req, res, ctx) {
         const concept = store.data.concepts[variant.conceptId] || {};
         const slot = store.data.expansionSlots[variant.slotId] || {};
         const isResetMode = force || staleVersion;
+
+        if (gameId === 'mtg') {
+          try {
+            const scryId = String(variant.externalIds?.scryfallId || '').trim().toLowerCase();
+            const setLower = String(slot.setCode || '').trim().toLowerCase();
+            const normCol = normalizeMtgCollectorNumber(slot.collectorNumber || '');
+            const rawColLower = String(slot.collectorNumber || '').trim().toLowerCase();
+            const normColLower = String(normCol.normalized || '').trim().toLowerCase();
+            const engNameLower = String(concept.canonicalName || concept.localizedNames?.it || '').trim().toLowerCase();
+
+            let scry =
+              (scryId && mtgBatchById?.get(scryId)) ||
+              (setLower && normColLower && mtgBatchBySetCol?.get(`${setLower}|${normColLower}`)) ||
+              (setLower && rawColLower && mtgBatchBySetCol?.get(`${setLower}|${rawColLower}`)) ||
+              (engNameLower && mtgBatchByName?.get(engNameLower)) ||
+              null;
+
+            let liveFallback = null;
+            if (!scry) {
+              liveFallback = await fetchLivePriceForVariant(ctx, {
+                gameId,
+                concept,
+                slot,
+                variant,
+                language: it.language
+              });
+            }
+
+            if (scry || liveFallback?.source) {
+              const scryPrice = scry
+                ? extractScryfallPriceByFinish(scry, variant.finish)
+                : {
+                    unitPrice: liveFallback.cmTrend,
+                    isEstimate: Boolean(liveFallback.cmIsEstimate),
+                    finishFallback: liveFallback.finishFallback || null
+                  };
+              const unitPrice = Number(scryPrice.unitPrice || 0);
+              const isEstimate = Boolean(scryPrice.isEstimate);
+              const finishFallback = scryPrice.finishFallback || null;
+              const priceSource = isEstimate ? 'scryfall_usd_est' : 'scryfall_eur';
+              const resolvedScryfallId = scry?.id || liveFallback?.scryfallId || variant.externalIds?.scryfallId || null;
+              const mechanics = scry ? extractScryfallMechanics(scry) : liveFallback?.mechanics || null;
+              const images = scry ? extractMtgScryfallImages(scry) : liveFallback?.images || null;
+
+              console.log(
+                `[PRICE_TRACE] gameId=mtg code=${variant.printedCode || ''} finish=${variant.finish || ''} source=${priceSource} finalPrice=${unitPrice} fallback=${finishFallback || 'none'}`
+              );
+
+              variant.priceCache = {
+                cmMin: unitPrice,
+                cmTrend: unitPrice,
+                cmIsEstimate: isEstimate,
+                ctMin: 0,
+                ctTrend: 0,
+                ctConfidence: 'none',
+                ebTrend: 0,
+                marketAvgEur: unitPrice,
+                priceSource,
+                ...(finishFallback ? { finishFallback } : {}),
+                pricingVersion: PRICING_LOGIC_VERSION,
+                updatedAt: new Date().toISOString(),
+                ttlExpiresAt: Date.now() + 24 * 60 * 60 * 1000
+              };
+
+              const nextExtIds = { ...(variant.externalIds || {}) };
+              if (resolvedScryfallId) {
+                nextExtIds.scryfallId = String(resolvedScryfallId).trim();
+              }
+              if (isResetMode) {
+                delete nextExtIds.cardtraderBlueprintId;
+              }
+              variant.externalIds = nextExtIds;
+
+              if (concept && concept.conceptId) {
+                let conceptDirty = false;
+                if (mechanics) {
+                  concept.mechanics = mechanics;
+                  if (!concept.oracleText && mechanics.oracleText) concept.oracleText = mechanics.oracleText;
+                  if (!concept.cardType && mechanics.typeLine) concept.cardType = mechanics.typeLine;
+                  conceptDirty = true;
+                }
+                if (images) {
+                  if (!concept.imageUrl && images.imageUrl) {
+                    concept.imageUrl = images.imageUrl;
+                    conceptDirty = true;
+                  }
+                  if (!concept.imageUrlLarge && images.imageUrlLarge) {
+                    concept.imageUrlLarge = images.imageUrlLarge;
+                    conceptDirty = true;
+                  }
+                }
+                if (conceptDirty) {
+                  store._dirty.concepts.add(concept.conceptId);
+                }
+              }
+
+              it.price = unitPrice;
+              store._dirty.variants.add(variant.variantId);
+              updatedCount++;
+              legacyToSync.push({
+                enrichedVariant: {
+                  ...variant,
+                  name: concept.localizedNames?.it || concept.canonicalName,
+                  englishName: concept.canonicalName,
+                  expansion: slot.setName,
+                  imageUrl: concept.imageUrl,
+                  imageUrlLarge: concept.imageUrlLarge
+                },
+                language: it.language || 'Italiano (ITA)',
+                deltaQty: 0
+              });
+            } else {
+              console.log(
+                `[PRICE_TRACE] gameId=mtg code=${variant.printedCode || ''} finish=${variant.finish || ''} source=none finalPrice=0 fallback=none`
+              );
+              failedCount++;
+            }
+          } catch (err) {
+            console.error(`[SCRYFALL_ERROR] code=${variant.printedCode || ''} msg=${err?.message || String(err)}`);
+            failedCount++;
+          }
+          continue;
+        }
+
         try {
           const live = await fetchLivePriceForVariant(ctx, {
             gameId,

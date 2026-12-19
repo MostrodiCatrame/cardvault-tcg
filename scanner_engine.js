@@ -14,6 +14,11 @@
 
 const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
+const {
+  extractScryfallPriceByFinish,
+  extractScryfallImages: serviceExtractScryfallImages,
+  extractScryfallMechanics
+} = require('./tcg_architecture/mtg_scryfall_service');
 
 const envGeminiModel = String(process.env.GEMINI_MODEL || '').trim();
 const GEMINI_MODEL = envGeminiModel && envGeminiModel !== 'gemini-2.5-flash' ? envGeminiModel : 'gemini-3.1-flash-lite';
@@ -40,13 +45,7 @@ function ensureHttpsUrl(url) {
 }
 
 function extractScryfallImages(card) {
-  if (!card || typeof card !== 'object') {
-    return { imageUrl: '', imageUrlLarge: '' };
-  }
-  const uris = card.image_uris || card.card_faces?.[0]?.image_uris || {};
-  const imageUrl = ensureHttpsUrl(uris.small || uris.normal || uris.png || uris.large || '');
-  const imageUrlLarge = ensureHttpsUrl(uris.large || uris.normal || uris.png || uris.small || '');
-  return { imageUrl, imageUrlLarge };
+  return serviceExtractScryfallImages(card);
 }
 
 function normalizeMtgCollectorNumber(rawNum) {
@@ -822,6 +821,7 @@ function scheduleAsyncCardTraderEnrichment(variantsToRefresh, langLabel, catalog
     return;
   }
   for (const v of variantsToRefresh.slice(0, 2)) {
+    if (normalizeStoreGameId(v?.gameId) === 'mtg') continue;
     if (v.priceCache?.ctTrend > 0 && v.priceCache?.ttlExpiresAt > Date.now()) continue;
     pendingCardTraderJobs.set(v.variantId, { v, langLabel, catalogStore, helpers });
   }
@@ -833,6 +833,7 @@ function scheduleAsyncCardTraderEnrichment(variantsToRefresh, langLabel, catalog
     pendingCardTraderJobs.clear();
     let changed = false;
     for (const { v, langLabel: lLabel, catalogStore: store, helpers: h } of jobs) {
+      if (normalizeStoreGameId(v?.gameId) === 'mtg') continue;
       try {
         const ctRes = await h.fetchCardTraderPrice({
           gameId: v.gameId || 'yugioh',
@@ -1287,12 +1288,8 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       const rarityBase = `${(sc.rarity || 'rare').charAt(0).toUpperCase() + (sc.rarity || 'rare').slice(1)}`;
       for (const fin of finishes) {
         const finishLabel = formatMtgFinishLabel(fin);
-        const rawEur = fin === 'etched'
-          ? (sc.prices?.eur_etched || sc.prices?.eur_foil || sc.prices?.eur || 0)
-          : fin === 'foil'
-            ? (sc.prices?.eur_foil || sc.prices?.eur || 0)
-            : (sc.prices?.eur || 0);
-        const eur = Number(rawEur) || 0;
+        const scryPrice = extractScryfallPriceByFinish(sc, fin);
+        const mechanics = extractScryfallMechanics(sc);
         catalogStore.upsertCatalogChain({
           game: 'mtg',
           name: extracted.printedName || sc.printed_name || sc.name,
@@ -1308,10 +1305,16 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
           artVariant: treatment.artVariant,
           scryfallId: sc.id,
           cardType: sc.type_line || '',
+          mechanics,
           imageUrl: imgs.imageUrl,
           imageUrlLarge: imgs.imageUrlLarge,
-          cmMin: eur > 0 ? Number((eur * 0.9).toFixed(2)) : 0,
-          cmTrend: eur,
+          cmMin: scryPrice.unitPrice,
+          cmTrend: scryPrice.unitPrice,
+          marketAvgEur: scryPrice.unitPrice,
+          cmIsEstimate: scryPrice.isEstimate,
+          priceSource: scryPrice.isEstimate ? 'scryfall_usd_est' : 'scryfall_eur',
+          finishFallback: scryPrice.finishFallback,
+          pricingVersion: 5,
           languageIso: langIso
         });
       }
@@ -1569,7 +1572,9 @@ async function resolveCandidatesAndConfidenceBand({
   const primarySlot = slotCandidates[0];
   const primaryVariants = primarySlot.variants;
 
-  scheduleAsyncCardTraderEnrichment(primaryVariants, langMeta.label, catalogStore, helpers);
+  if (storeGameId !== 'mtg') {
+    scheduleAsyncCardTraderEnrichment(primaryVariants, langMeta.label, catalogStore, helpers);
+  }
 
   let printVariants = [];
   if (storeGameId === 'mtg' && Array.isArray(extracted.mtgPrintVariants) && extracted.mtgPrintVariants.length > 0) {
