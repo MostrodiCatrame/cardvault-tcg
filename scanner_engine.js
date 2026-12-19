@@ -30,6 +30,83 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const externalHttpCache = new Map();
 const HTTP_CACHE_TTL_MS = 30 * 60 * 1000;
+const SCRYFALL_MIN_DELAY_MS = 100;
+let lastScryfallRequestAt = 0;
+
+function ensureHttpsUrl(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  return s.replace(/^http:\/\//i, 'https://');
+}
+
+function extractScryfallImages(card) {
+  if (!card || typeof card !== 'object') {
+    return { imageUrl: '', imageUrlLarge: '' };
+  }
+  const uris = card.image_uris || card.card_faces?.[0]?.image_uris || {};
+  const imageUrl = ensureHttpsUrl(uris.small || uris.normal || uris.png || uris.large || '');
+  const imageUrlLarge = ensureHttpsUrl(uris.large || uris.normal || uris.png || uris.small || '');
+  return { imageUrl, imageUrlLarge };
+}
+
+function normalizeMtgCollectorNumber(rawNum) {
+  const raw = String(rawNum || '').trim();
+  if (!raw) return { raw: '', normalized: '', printedTotalY: null };
+  const slashIdx = raw.indexOf('/');
+  let basePart = raw;
+  let printedTotalY = null;
+  if (slashIdx > 0) {
+    basePart = raw.slice(0, slashIdx).trim();
+    const totalDigits = raw.slice(slashIdx + 1).replace(/\D/g, '');
+    if (totalDigits) {
+      const parsedTotal = parseInt(totalDigits, 10);
+      if (Number.isFinite(parsedTotal) && parsedTotal > 0) printedTotalY = parsedTotal;
+    }
+  }
+  const stripped = basePart.replace(/^0+(?=\d)/, '');
+  return {
+    raw: basePart,
+    normalized: stripped || basePart,
+    printedTotalY
+  };
+}
+
+function deriveMtgTreatment(card) {
+  const frameEffects = Array.isArray(card?.frame_effects) ? card.frame_effects : [];
+  const promoTypes = Array.isArray(card?.promo_types) ? card.promo_types : [];
+  const borderColor = String(card?.border_color || '').toLowerCase();
+  const fullArt = Boolean(card?.full_art);
+
+  if (borderColor === 'borderless') {
+    return { treatmentLabel: 'Borderless', artVariant: 'borderless', frameEffects, promoTypes };
+  }
+  if (frameEffects.includes('showcase')) {
+    return { treatmentLabel: 'Showcase', artVariant: 'showcase', frameEffects, promoTypes };
+  }
+  if (frameEffects.includes('extendedart')) {
+    return { treatmentLabel: 'Extended Art', artVariant: 'extended', frameEffects, promoTypes };
+  }
+  if (frameEffects.includes('etched')) {
+    return { treatmentLabel: 'Etched', artVariant: 'etched', frameEffects, promoTypes };
+  }
+  if (String(card?.frame || '') === '1997' || String(card?.frame || '') === '1993' || frameEffects.includes('retro')) {
+    return { treatmentLabel: 'Retro Frame', artVariant: 'retro', frameEffects, promoTypes };
+  }
+  if (fullArt) {
+    return { treatmentLabel: 'Full Art', artVariant: 'fullart', frameEffects, promoTypes };
+  }
+  if (promoTypes.length > 0 || card?.promo) {
+    return { treatmentLabel: 'Promo', artVariant: 'promo', frameEffects, promoTypes };
+  }
+  return { treatmentLabel: 'Normal', artVariant: 'standard', frameEffects, promoTypes };
+}
+
+function formatMtgFinishLabel(fin) {
+  const f = String(fin || '').toLowerCase();
+  if (f === 'foil') return 'Foil';
+  if (f === 'etched') return 'Etched Foil';
+  return 'Non-Foil';
+}
 
 const LANGUAGE_MAP = {
   it: { label: 'Italiano (ITA)', cmId: 5, flag: '🇮🇹', short: 'IT' },
@@ -197,6 +274,38 @@ async function fetchHttpsJsonCached(url, timeoutMs = EXTERNAL_API_TIMEOUT_MS) {
   }
 }
 
+async function fetchScryfallJson(url, timeoutMs = EXTERNAL_API_TIMEOUT_MS) {
+  const cacheKey = `scry::${url}`;
+  const cached = externalHttpCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const now = Date.now();
+  const elapsed = now - lastScryfallRequestAt;
+  if (lastScryfallRequestAt > 0 && elapsed < SCRYFALL_MIN_DELAY_MS) {
+    await sleep(SCRYFALL_MIN_DELAY_MS - elapsed);
+  }
+  lastScryfallRequestAt = Date.now();
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'CardVaultTCG/1.0',
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!res.ok) return null;
+    const parsed = await res.json();
+    externalHttpCache.set(cacheKey, { data: parsed, expiresAt: Date.now() + HTTP_CACHE_TTL_MS });
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
 function buildGeminiPrompts(promptGameId) {
   const gameHints = {
     yugioh:
@@ -208,6 +317,36 @@ function buildGeminiPrompts(promptGameId) {
     riftbound:
       'Riftbound: title at top; setCode and collectorNumber in the card footer.'
   };
+
+  if (promptGameId === 'magic') {
+    const mtgSystemInstruction =
+      'You are a high-precision Magic: The Gathering (MTG) Trading Card OCR engine tolerant to glare, foil reflections, Showcase/Borderless/Secret Lair layouts, and slight tilt. ' +
+      'Read ONLY the single main, largest, most central card in the frame; ignore any secondary, partial, or background cards and ignore flavor/rules body text. ' +
+      'CRITICAL CHARACTER DISAMBIGUATION for bottom-left setCode and collectorNumber: ' +
+      'never confuse 0 vs O vs 8 vs B, 1 vs I vs L, 5 vs S, 2 vs Z. ' +
+      'Never hallucinate unreadable characters: if glare or cropping hides part of a code, leave that field as "" and set collectorConfidence to "low" or "medium". ' +
+      'Return STRICT JSON only matching: ' +
+      '{ "cards": [{ "name": "", "cardName": "", "englishName": "", "setCode": "", "collectorNumber": "", "rarityLetter": "", "bottomSymbol": "", "language": "", "looksExtendedArt": false, "collectorConfidence": "high|medium|low", "confidence": "high|medium|low" }] }.';
+
+    const mtgUserPrompt =
+      'Active gameId: "magic". Magic: The Gathering card OCR. ' +
+      'Inspect the bottom-left footer AND the card title carefully and return STRICT JSON: ' +
+      '{ "cards": [{ ' +
+      '"name": "main card title (even if stylized, vertical, moved for Showcase/Borderless/Secret Lair, or with subtitle/flavor name)", ' +
+      '"cardName": "same exact printed title on the card", ' +
+      '"englishName": "official English card name if known/deducible, else same as name", ' +
+      '"setCode": "3-4 char set code at bottom-left (e.g. FRA, MH3, FDN, BLB), or empty string if absent/unreadable", ' +
+      '"collectorNumber": "collector number at bottom-left preserving any letter/symbol suffix or slash (e.g. 0125, 125/291, 125a, 125★)", ' +
+      '"rarityLetter": "single rarity letter next to collectorNumber (C, U, R, M, S, P) or empty string", ' +
+      '"bottomSymbol": "\\"star\\" if ★ appears between setCode and language, \\"dot\\" if • appears, otherwise empty string", ' +
+      '"language": "language code at bottom-left (EN, IT, DE, FR, ES, JP, PT, KO) or deduced from card text", ' +
+      '"looksExtendedArt": "boolean: true if Borderless, Extended Art, Full Art, or Showcase", ' +
+      '"collectorConfidence": "high|medium|low reliability of reading the bottom-left footer", ' +
+      '"confidence": "high|medium|low overall confidence" ' +
+      '}] }.';
+
+    return { systemInstruction: mtgSystemInstruction, userPrompt: mtgUserPrompt };
+  }
 
   const systemInstruction =
     'You are a high-precision Trading Card Game (TCG) OCR engine tolerant to glare, foil reflections, and slight tilt. ' +
@@ -301,12 +440,10 @@ function parseCardEntry(gameId, rawCard) {
     }
   } else if (storeGameId === 'mtg') {
     if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
-    const frac = /\b(\d{1,4})\/(\d{1,4})\b/.exec(rawNum);
-    if (frac) {
-      collectorNumber = frac[1];
-      printedTotalY = Number(frac[2]);
-    } else if (rawNum) {
-      collectorNumber = rawNum.replace(/^0+(\d)/, '$1').toUpperCase();
+    const normMtg = normalizeMtgCollectorNumber(rawNum);
+    if (normMtg.raw) {
+      collectorNumber = normMtg.normalized;
+      if (normMtg.printedTotalY) printedTotalY = normMtg.printedTotalY;
     }
   } else if (storeGameId === 'pokemon') {
     if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
@@ -331,16 +468,32 @@ function parseCardEntry(gameId, rawCard) {
       ? true
       : (String(rawCard?.looksExtendedArt || '').toLowerCase() === 'false' ? false : null));
 
+  const rawRarityLetter = String(rawCard?.rarityLetter || '').trim().toUpperCase();
+  const rarityLetter = /^[CURMSP]$/.test(rawRarityLetter) ? rawRarityLetter : '';
+  const rawBottomSym = String(rawCard?.bottomSymbol || '').trim().toLowerCase();
+  const bottomSymbol = (rawBottomSym === 'star' || rawBottomSym === '★')
+    ? 'star'
+    : (rawBottomSym === 'dot' || rawBottomSym === '•')
+      ? 'dot'
+      : '';
+  const collectorConfidence = rawCard?.collectorConfidence
+    ? normalizeConfidence(rawCard.collectorConfidence)
+    : confLabel;
+
   return {
     printedName: cardName,
     canonicalEnglishName: englishName,
     nameConfidence,
     confidence: confLabel,
-    footerConfidence: setCode ? 0.9 : 0.4,
+    collectorConfidence,
+    footerConfidence: setCode ? (collectorConfidence === 'high' ? 0.95 : collectorConfidence === 'medium' ? 0.75 : 0.45) : 0.4,
     passcode8Digit,
     hpNumber: Number(rawCard?.hp) > 0 ? Number(rawCard.hp) : null,
     setCode,
     collectorNumber,
+    rawCollectorNumber: storeGameId === 'mtg' ? normalizeMtgCollectorNumber(rawNum).raw : null,
+    rarityLetter,
+    bottomSymbol,
     fullPrintedCode,
     printedTotalY,
     languageIso,
@@ -959,17 +1112,36 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
     }
   } else if (storeGameId === 'mtg') {
     let scryfallPrints = [];
-    if (extracted.setCode && extracted.collectorNumber) {
-      const cleanNum = String(extracted.collectorNumber).replace(/^0+(\d)/, '$1');
-      const cardObj = await fetchHttpsJsonCached(
-        `https://api.scryfall.com/cards/${encodeURIComponent(extracted.setCode.toLowerCase())}/${encodeURIComponent(cleanNum)}`
+    let exactCard = null;
+    let matchedBy = null;
+    const scryLangMap = { it: 'it', en: 'en', ja: 'ja', de: 'de', fr: 'fr', es: 'es', pt: 'pt', ko: 'ko' };
+    const scryLang = scryLangMap[langIso] || 'en';
+
+    // Priorità 1 — Codice (setCode + collectorNumber)
+    if (extracted.setCode && (extracted.collectorNumber || extracted.rawCollectorNumber)) {
+      const setLower = extracted.setCode.toLowerCase();
+      const normInfo = normalizeMtgCollectorNumber(extracted.rawCollectorNumber || extracted.collectorNumber);
+      const normNum = normInfo.normalized || String(extracted.collectorNumber || '').trim();
+      const rawNum = normInfo.raw || normNum;
+
+      let cardObj = await fetchScryfallJson(
+        `https://api.scryfall.com/cards/${encodeURIComponent(setLower)}/${encodeURIComponent(normNum)}`
       );
+      if ((!cardObj || cardObj.object !== 'card') && rawNum && rawNum !== normNum) {
+        cardObj = await fetchScryfallJson(
+          `https://api.scryfall.com/cards/${encodeURIComponent(setLower)}/${encodeURIComponent(rawNum)}`
+        );
+      }
+
       if (cardObj && cardObj.object === 'card') {
+        const shouldCheckName = Boolean(ocrName) && extracted.collectorConfidence !== 'high';
         const nameMatches =
-          !ocrName ||
+          !shouldCheckName ||
           namesMatchFuzzy(ocrName, cardObj.name) ||
           namesMatchFuzzy(ocrName, cardObj.printed_name);
         if (nameMatches) {
+          exactCard = cardObj;
+          matchedBy = 'code';
           scryfallPrints = [cardObj];
         } else {
           extracted.crossCheckMismatch = true;
@@ -980,38 +1152,147 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       }
     }
 
-    if (scryfallPrints.length === 0 && ocrName) {
+    // Priorità 2 — Fallback Nome (+ set opzionale)
+    if (scryfallPrints.length === 0 && (ocrName || extracted.printedName)) {
+      const queryNames = Array.from(
+        new Set([extracted.canonicalEnglishName, extracted.printedName, ocrName].map((s) => String(s || '').trim()).filter(Boolean))
+      );
       let searchRes = null;
-      if (extracted.collectorNumber && !extracted.crossCheckMismatch) {
-        const q = `"${ocrName}" cn:${String(extracted.collectorNumber).replace(/^0+(\d)/, '$1')}`;
-        searchRes = await fetchHttpsJsonCached(
-          `https://api.scryfall.com/cards/search?unique=prints&q=${encodeURIComponent(q)}`
-        );
+
+      for (const qName of queryNames) {
+        if (extracted.setCode && !extracted.crossCheckMismatch) {
+          const qWithSet = `!"${qName}" set:${extracted.setCode.toLowerCase()}`;
+          searchRes = await fetchScryfallJson(
+            `https://api.scryfall.com/cards/search?q=${encodeURIComponent(qWithSet)}&unique=prints`
+          );
+        }
+        if (!Array.isArray(searchRes?.data) || searchRes.data.length === 0) {
+          const qExact = `!"${qName}"`;
+          searchRes = await fetchScryfallJson(
+            `https://api.scryfall.com/cards/search?q=${encodeURIComponent(qExact)}&unique=prints`
+          );
+        }
+        if ((!Array.isArray(searchRes?.data) || searchRes.data.length === 0) && scryLang !== 'en') {
+          const qLocal = `lang:${scryLang} "${qName}"`;
+          searchRes = await fetchScryfallJson(
+            `https://api.scryfall.com/cards/search?q=${encodeURIComponent(qLocal)}&unique=prints&include_multilingual=true`
+          );
+        }
+        if (Array.isArray(searchRes?.data) && searchRes.data.length > 0) {
+          scryfallPrints = searchRes.data;
+          matchedBy = 'name';
+          break;
+        }
       }
-      if (!Array.isArray(searchRes?.data) || searchRes.data.length === 0) {
-        searchRes = await fetchHttpsJsonCached(
-          `https://api.scryfall.com/cards/search?unique=prints&q=${encodeURIComponent(`"${ocrName}"`)}`
-        );
+
+      if (scryfallPrints.length === 0) {
+        const fuzzyTarget = queryNames[0];
+        if (fuzzyTarget) {
+          const fuzzyCard = await fetchScryfallJson(
+            `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(fuzzyTarget)}`
+          );
+          if (fuzzyCard && fuzzyCard.object === 'card') {
+            scryfallPrints = [fuzzyCard];
+            matchedBy = 'name';
+          }
+        }
       }
-      if (Array.isArray(searchRes?.data)) {
-        scryfallPrints = searchRes.data;
-        if (extracted.setCode && scryfallPrints.length > 1) {
-          scryfallPrints = scoreAndSortSetsByCodeSimilarity(
-            scryfallPrints,
-            extracted.setCode,
-            extracted.collectorNumber,
-            (sc) => ({ setCode: (sc.set || '').toUpperCase(), collectorNumber: String(sc.collector_number || '') })
-          ).map((s) => s.item);
+
+      if (extracted.setCode && scryfallPrints.length > 1) {
+        scryfallPrints = scoreAndSortSetsByCodeSimilarity(
+          scryfallPrints,
+          extracted.setCode,
+          extracted.collectorNumber,
+          (sc) => ({ setCode: (sc.set || '').toUpperCase(), collectorNumber: String(sc.collector_number || '') })
+        ).map((s) => s.item);
+      }
+    }
+
+    // Recupera tutte le stampe della carta in quel set tramite oracle_id (max 1 chiamata con cache in memoria)
+    const anchorCard = exactCard || scryfallPrints[0] || null;
+    if (anchorCard && anchorCard.oracle_id) {
+      const targetSet = String(exactCard?.set || anchorCard.set || extracted.setCode || '').toLowerCase();
+      if (targetSet) {
+        const setPrintsRes = await fetchScryfallJson(
+          `https://api.scryfall.com/cards/search?q=${encodeURIComponent(`oracleid:${anchorCard.oracle_id} set:${targetSet}`)}&unique=prints`
+        );
+        if (Array.isArray(setPrintsRes?.data) && setPrintsRes.data.length > 0) {
+          const seenIds = new Set();
+          const ordered = [];
+          if (exactCard) {
+            ordered.push(exactCard);
+            seenIds.add(exactCard.id);
+          }
+          for (const p of setPrintsRes.data) {
+            if (!seenIds.has(p.id)) {
+              seenIds.add(p.id);
+              ordered.push(p);
+            }
+          }
+          scryfallPrints = ordered;
         }
       }
     }
 
-    for (const sc of scryfallPrints.slice(0, 6)) {
-      const imgs = sc.image_uris || sc.card_faces?.[0]?.image_uris || {};
+    if (scryfallPrints.length > 0) {
+      extracted.mtgMatchedBy = matchedBy || 'name';
+      extracted.mtgPrintVariants = scryfallPrints.map((sc) => {
+        const imgs = extractScryfallImages(sc);
+        const finishes = Array.isArray(sc.finishes) && sc.finishes.length > 0 ? sc.finishes : ['nonfoil', 'foil'];
+        const treatment = deriveMtgTreatment(sc);
+        return {
+          scryfallId: sc.id,
+          setCode: String(sc.set || '').toUpperCase(),
+          setName: sc.set_name || String(sc.set || '').toUpperCase(),
+          collectorNumber: String(sc.collector_number || ''),
+          rarity: String(sc.rarity || 'rare'),
+          finishes,
+          treatmentLabel: treatment.treatmentLabel,
+          artVariant: treatment.artVariant,
+          frameEffects: treatment.frameEffects,
+          promoTypes: treatment.promoTypes,
+          imageUrl: imgs.imageUrl,
+          imageUrlLarge: imgs.imageUrlLarge,
+          eurPrice: sc.prices?.eur ? Number(sc.prices.eur) : null,
+          eurFoilPrice: sc.prices?.eur_foil ? Number(sc.prices.eur_foil) : null,
+          eurEtchedPrice: sc.prices?.eur_etched ? Number(sc.prices.eur_etched) : null
+        };
+      });
+
+      const primaryFinishes = extracted.mtgPrintVariants[0].finishes || [];
+      if (
+        (extracted.bottomSymbol === 'star' && primaryFinishes.includes('foil')) ||
+        (primaryFinishes.length === 1 && primaryFinishes[0] === 'foil')
+      ) {
+        extracted.mtgSuggestedFinish = 'foil';
+      } else if (primaryFinishes.length === 1 && primaryFinishes[0] === 'etched') {
+        extracted.mtgSuggestedFinish = 'etched';
+      } else if (primaryFinishes.includes('nonfoil')) {
+        extracted.mtgSuggestedFinish = 'nonfoil';
+      } else {
+        extracted.mtgSuggestedFinish = primaryFinishes[0] || 'nonfoil';
+      }
+
+      // Allinea setCode/collectorNumber estratti al match esatto se trovato per codice
+      if (exactCard) {
+        extracted.setCode = String(exactCard.set || '').toUpperCase();
+        extracted.collectorNumber = String(exactCard.collector_number || '').toUpperCase();
+      }
+    }
+
+    for (const sc of scryfallPrints.slice(0, 8)) {
+      const imgs = extractScryfallImages(sc);
       const finishes = Array.isArray(sc.finishes) && sc.finishes.length > 0 ? sc.finishes : ['nonfoil', 'foil'];
+      const treatment = deriveMtgTreatment(sc);
+      const rarityBase = `${(sc.rarity || 'rare').charAt(0).toUpperCase() + (sc.rarity || 'rare').slice(1)}`;
       for (const fin of finishes) {
-        const finishLabel = fin === 'foil' ? 'Foil' : fin === 'etched' ? 'Etched Foil' : 'Normale (Non-Foil)';
-        const eur = Number(fin === 'foil' ? sc.prices?.eur_foil || sc.prices?.eur || 0 : sc.prices?.eur || 0);
+        const finishLabel = formatMtgFinishLabel(fin);
+        const rawEur = fin === 'etched'
+          ? (sc.prices?.eur_etched || sc.prices?.eur_foil || sc.prices?.eur || 0)
+          : fin === 'foil'
+            ? (sc.prices?.eur_foil || sc.prices?.eur || 0)
+            : (sc.prices?.eur || 0);
+        const eur = Number(rawEur) || 0;
         catalogStore.upsertCatalogChain({
           game: 'mtg',
           name: extracted.printedName || sc.printed_name || sc.name,
@@ -1021,12 +1302,14 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
           printedTotal: sc.card_count || extracted.printedTotalY || null,
           collectorNumber: String(sc.collector_number || '').toUpperCase(),
           code: `${(sc.set || '').toUpperCase()} ${sc.collector_number || ''}`.trim(),
-          rarity: `${(sc.rarity || 'rare').charAt(0).toUpperCase() + (sc.rarity || 'rare').slice(1)} • ${finishLabel}`,
+          rarity: rarityBase,
           finish: finishLabel,
           edition: 'Standard',
+          artVariant: treatment.artVariant,
+          scryfallId: sc.id,
           cardType: sc.type_line || '',
-          imageUrl: imgs.small || imgs.normal || '',
-          imageUrlLarge: imgs.large || imgs.normal || '',
+          imageUrl: imgs.imageUrl,
+          imageUrlLarge: imgs.imageUrlLarge,
           cmMin: eur > 0 ? Number((eur * 0.9).toFixed(2)) : 0,
           cmTrend: eur,
           languageIso: langIso
@@ -1289,7 +1572,9 @@ async function resolveCandidatesAndConfidenceBand({
   scheduleAsyncCardTraderEnrichment(primaryVariants, langMeta.label, catalogStore, helpers);
 
   let printVariants = [];
-  if (typeof helpers?.listCardTraderPrintVariants === 'function') {
+  if (storeGameId === 'mtg' && Array.isArray(extracted.mtgPrintVariants) && extracted.mtgPrintVariants.length > 0) {
+    printVariants = extracted.mtgPrintVariants;
+  } else if (typeof helpers?.listCardTraderPrintVariants === 'function') {
     try {
       printVariants = await helpers.listCardTraderPrintVariants({
         gameId: storeGameId,
@@ -1356,8 +1641,37 @@ async function resolveCandidatesAndConfidenceBand({
   let needsReview = confidenceBand !== 'A';
   let reviewReason = null;
   let suggestedArtVariant = null;
+  const suggestedFinish = storeGameId === 'mtg' ? (extracted.mtgSuggestedFinish || 'nonfoil') : null;
 
-  if (printVariants.length > 0) {
+  if (storeGameId === 'mtg' && printVariants.length > 0) {
+    const matchedBy = extracted.mtgMatchedBy || 'name';
+    const primaryPrint = printVariants[0];
+    const finishes = Array.isArray(primaryPrint.finishes) ? primaryPrint.finishes : [];
+    const targetFinishLabel = formatMtgFinishLabel(suggestedFinish);
+    const matchingVar = primaryVariants.find((v) => String(v.finish || '').toLowerCase() === targetFinishLabel.toLowerCase());
+    if (matchingVar) {
+      preselectedVariantId = matchingVar.variantId;
+    }
+
+    if (matchedBy === 'code' && printVariants.length === 1 && finishes.length === 1) {
+      confidenceBand = 'A';
+      needsReview = false;
+      reviewReason = null;
+      bandReason = 'MTG • Stampa e finish univoci confermati da codice set + numero.';
+    } else if (printVariants.length === 1 && finishes.length > 1) {
+      confidenceBand = 'B';
+      needsReview = true;
+      reviewReason = 'mtg_finish_selection';
+      bandReason = 'MTG • Mono-stampa nel set con più finiture disponibili — conferma il finish.';
+    } else {
+      confidenceBand = 'B';
+      needsReview = true;
+      reviewReason = matchedBy === 'code' ? 'mtg_multiple_printings' : 'mtg_code_uncertain';
+      bandReason = matchedBy === 'code'
+        ? 'MTG • Più stampe/trattamenti trovati nel set — conferma versione e finish.'
+        : 'MTG • Identificazione per nome o codice incerto — verifica stampa, trattamento e finish.';
+    }
+  } else if (printVariants.length > 0) {
     const selectedVar = primaryVariants.find((v) => v.variantId === preselectedVariantId) || primaryVariants[0];
     const targetRarityStr = selectedVar?.rarity || extracted.observedFinish || '';
     const canonFn = typeof helpers?.canonicalizeYgoRarity === 'function'
@@ -1428,6 +1742,8 @@ async function resolveCandidatesAndConfidenceBand({
     languageIso: langIso,
     looksExtendedArt: extracted.looksExtendedArt ?? null,
     printVariants,
+    ...(suggestedFinish ? { suggestedFinish } : {}),
+    ...(extracted.mtgMatchedBy ? { matchedBy: extracted.mtgMatchedBy } : {}),
     needsReview,
     ...(reviewReason ? { reviewReason } : {}),
     ...(suggestedArtVariant ? { suggestedArtVariant } : {})
@@ -1441,6 +1757,8 @@ async function resolveCandidatesAndConfidenceBand({
     needsReview,
     ...(reviewReason ? { reviewReason } : {}),
     ...(suggestedArtVariant ? { suggestedArtVariant } : {}),
+    ...(suggestedFinish ? { suggestedFinish } : {}),
+    ...(extracted.mtgMatchedBy ? { matchedBy: extracted.mtgMatchedBy } : {}),
     looksExtendedArt: extracted.looksExtendedArt ?? null,
     printVariants,
     preselectedVariantId,
@@ -1458,5 +1776,10 @@ module.exports = {
   LANGUAGE_MAP,
   extractCardIdentityAndRoi,
   parseMultiRoiByGame,
-  resolveCandidatesAndConfidenceBand
+  resolveCandidatesAndConfidenceBand,
+  fetchScryfallJson,
+  extractScryfallImages,
+  deriveMtgTreatment,
+  formatMtgFinishLabel,
+  normalizeMtgCollectorNumber
 };

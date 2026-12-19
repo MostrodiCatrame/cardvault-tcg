@@ -277,8 +277,8 @@ class FourLevelCatalogStore {
       passcode: normalizedPasscode || normalizePasscode(existingConcept.passcode || ''),
       hp: raw.hp !== undefined ? Number(raw.hp) : existingConcept.hp,
       oracleText: raw.desc || raw.oracleText || existingConcept.oracleText || '',
-      imageUrl: raw.imageUrl || existingConcept.imageUrl || '',
-      imageUrlLarge: raw.imageUrlLarge || existingConcept.imageUrlLarge || raw.imageUrl || '',
+      imageUrl: String(raw.imageUrl || existingConcept.imageUrl || '').replace(/^http:\/\//i, 'https://'),
+      imageUrlLarge: String(raw.imageUrlLarge || existingConcept.imageUrlLarge || raw.imageUrl || '').replace(/^http:\/\//i, 'https://'),
       legality: existingConcept.legality || 'Unlimited'
     };
 
@@ -329,11 +329,17 @@ class FourLevelCatalogStore {
     const rarity = raw.rarity || 'Rare';
     const edition = raw.edition || '1st Edition';
     const finish = raw.finish || inferFinishFromRarity(rarity);
-    const artVariant = String(raw.artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard';
+    const rawArt = String(raw.artVariant || '').trim().toLowerCase();
+    const artVariant = gameId === 'mtg'
+      ? (rawArt && rawArt !== 'normal' ? rawArt : 'standard')
+      : (rawArt === 'extended' ? 'extended' : 'standard');
     const baseVariantId = `${slotId}__${slugify(rarity)}__${slugify(edition)}`;
-    const variantId = artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId;
+    const variantId = gameId === 'mtg'
+      ? `${baseVariantId}__${slugify(finish)}${artVariant !== 'standard' ? `__${slugify(artVariant)}` : ''}`
+      : (artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId);
     const existingVar = this.data.variants[variantId] || {};
     const bpIdVal = raw.blueprintId || raw.cardtraderBlueprintId || null;
+    const scryfallIdVal = raw.scryfallId || raw.externalIds?.scryfallId || null;
 
     const cmTrend = Number(raw.cmTrend ?? existingVar.priceCache?.cmTrend ?? 0);
     const cmMin = Number(raw.cmMin ?? existingVar.priceCache?.cmMin ?? 0);
@@ -357,6 +363,7 @@ class FourLevelCatalogStore {
       externalIds: {
         ...(existingVar.externalIds || {}),
         ...(bpIdVal ? { cardtraderBlueprintId: bpIdVal } : {}),
+        ...(scryfallIdVal ? { scryfallId: String(scryfallIdVal).trim() } : {}),
         ...(raw.cardTraderUrl ? { cardtraderUrl: raw.cardTraderUrl } : {}),
         ...(raw.ygoprodeckUrl ? { ygoprodeckUrl: raw.ygoprodeckUrl } : {}),
         cardmarketSearchKey: `${setCode}-${collectorNumber}`

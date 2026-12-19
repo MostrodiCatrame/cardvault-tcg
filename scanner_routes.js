@@ -27,7 +27,12 @@ const {
   GEMINI_MODEL,
   extractCardIdentityAndRoi,
   parseMultiRoiByGame,
-  resolveCandidatesAndConfidenceBand
+  resolveCandidatesAndConfidenceBand,
+  fetchScryfallJson,
+  extractScryfallImages,
+  deriveMtgTreatment,
+  formatMtgFinishLabel,
+  normalizeMtgCollectorNumber
 } = require('./scanner_engine');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
 const { FourLevelCatalogStore, inferFinishFromRarity } = require('./tcg_architecture/four_level_store');
@@ -207,6 +212,8 @@ function searchLocalCatalogStore(store, gameId, query, limit = 25) {
           const printedCodeLower = String(v.printedCode || '').toLowerCase();
           if (q && (printedCodeLower.includes(q) || (qEn !== q && printedCodeLower.includes(qEn)))) codeMatch = true;
           const finish = v.finish || 'Normale';
+          const imgSmall = String(concept.imageUrl || '').replace(/^http:\/\//i, 'https://');
+          const imgLarge = String(concept.imageUrlLarge || concept.imageUrl || '').replace(/^http:\/\//i, 'https://');
           matchingPrints.push({
             printKey: v.variantId,
             gameId,
@@ -218,12 +225,18 @@ function searchLocalCatalogStore(store, gameId, query, limit = 25) {
             printedCode: v.printedCode || `${slot.setCode || 'MISC'}-${slot.collectorNumber || '001'}`,
             printedTotal: store.data.sets?.[slot.setId]?.printedTotal || null,
             rarity: v.rarity || 'Common',
-            availableFinishes: finish === 'Foil' ? ['Foil', 'Normale'] : ['Normale', 'Foil'],
+            finishes: gameId === 'mtg' ? ['nonfoil', 'foil'] : undefined,
+            availableFinishes: gameId === 'mtg'
+              ? ['Non-Foil', 'Foil', 'Etched Foil']
+              : (finish === 'Foil' ? ['Foil', 'Normale'] : ['Normale', 'Foil']),
             defaultFinish: finish,
             availableEditions: gameId === 'yugioh' ? ['1st Edition', 'Unlimited', 'Limited Edition'] : ['Standard'],
             defaultEdition: v.edition || (gameId === 'yugioh' ? '1st Edition' : 'Standard'),
-            imageUrl: concept.imageUrl || '',
-            imageUrlLarge: concept.imageUrlLarge || concept.imageUrl || '',
+            scryfallId: v.externalIds?.scryfallId || null,
+            treatmentLabel: v.artVariant && v.artVariant !== 'standard' ? v.artVariant : 'Normal',
+            artVariant: v.artVariant || 'standard',
+            imageUrl: imgSmall,
+            imageUrlLarge: imgLarge,
             priceEur: Number(v.priceCache?.cmTrend || v.priceCache?.ctTrend || v.priceCache?.marketAvgEur || 0) || null,
             priceFoilEur: null,
             externalIds: {
@@ -257,14 +270,25 @@ function searchLocalCatalogStore(store, gameId, query, limit = 25) {
     }
 
     if (nameMatch || codeMatch) {
+      const cImgSmall = String(concept.imageUrl || '').replace(/^http:\/\//i, 'https://');
+      const cImgLarge = String(concept.imageUrlLarge || concept.imageUrl || '').replace(/^http:\/\//i, 'https://');
+      const firstPrint = matchingPrints[0] || {};
       results.push({
         id: concept.conceptId,
         gameId,
         name: concept.localizedNames?.it || concept.canonicalName,
         englishName: concept.canonicalName,
         subtitle: [concept.cardType, concept.attribute].filter(Boolean).join(' • ') || gameId.toUpperCase(),
-        imageUrl: concept.imageUrl || '',
-        imageUrlLarge: concept.imageUrlLarge || concept.imageUrl || '',
+        imageUrl: cImgSmall,
+        imageUrlLarge: cImgLarge,
+        ...(gameId === 'mtg' ? {
+          scryfallId: firstPrint.scryfallId || null,
+          setCode: firstPrint.setCode || '',
+          collectorNumber: firstPrint.collectorNumber || '',
+          rarity: firstPrint.rarity || '',
+          finishes: firstPrint.finishes || ['nonfoil', 'foil'],
+          treatmentLabel: firstPrint.treatmentLabel || 'Normal'
+        } : {}),
         passcode: concept.passcode || null,
         cardType: concept.cardType || '',
         attribute: concept.attribute || '',
@@ -830,7 +854,9 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
   const printedCode = String(variant?.printedCode || '').trim().toUpperCase();
   const rarity = String(variant?.rarity || '').trim();
   const finish = String(variant?.finish || '').trim().toLowerCase();
-  const isFoil = finish.includes('foil') || /secret|ultra|super|starlight|ghost|ultimate|collector|foil/i.test(rarity);
+  const isEtched = finish.includes('etched');
+  const isNonFoil = finish.includes('non-foil') || finish.includes('nonfoil') || finish.includes('normale');
+  const isFoil = !isNonFoil && !isEtched && (finish.includes('foil') || (!finish && /secret|ultra|super|starlight|ghost|ultimate|collector|foil/i.test(rarity)));
   const canonRarity = typeof ctx.canonicalizeYgoRarity === 'function' ? ctx.canonicalizeYgoRarity : fallbackCanonicalizeYgoRarity;
 
   // 1. CardTrader (se token configurato)
@@ -930,18 +956,38 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
     }
   } else if (gameId === 'mtg') {
     try {
+      const scryfallId = String(variant?.externalIds?.scryfallId || '').trim();
       const setCode = String(slot?.setCode || '').trim().toLowerCase();
-      const colNum = String(slot?.collectorNumber || '').trim().toLowerCase();
+      const rawColNum = String(slot?.collectorNumber || '').trim();
+      const normCol = normalizeMtgCollectorNumber(rawColNum);
       let scry = null;
-      if (setCode && colNum && setCode !== 'misc') {
-        scry = await httpsGetJson(`https://api.scryfall.com/cards/${encodeURIComponent(setCode)}/${encodeURIComponent(colNum)}`).catch(() => null);
+      if (scryfallId) {
+        scry = await fetchScryfallJson(`https://api.scryfall.com/cards/${encodeURIComponent(scryfallId)}`);
+      }
+      if (!scry && setCode && normCol.normalized && setCode !== 'misc') {
+        scry = await fetchScryfallJson(
+          `https://api.scryfall.com/cards/${encodeURIComponent(setCode)}/${encodeURIComponent(normCol.normalized)}`
+        );
+        if (!scry && normCol.raw && normCol.raw !== normCol.normalized) {
+          scry = await fetchScryfallJson(
+            `https://api.scryfall.com/cards/${encodeURIComponent(setCode)}/${encodeURIComponent(normCol.raw)}`
+          );
+        }
       }
       if (!scry && engName) {
-        scry = await httpsGetJson(`https://api.scryfall.com/cards/named?exact=${encodeURIComponent(engName)}`).catch(() => null);
+        scry = await fetchScryfallJson(`https://api.scryfall.com/cards/named?exact=${encodeURIComponent(engName)}`);
       }
       if (scry?.prices) {
-        const eurRaw = isFoil ? (scry.prices.eur_foil || scry.prices.eur) : (scry.prices.eur || scry.prices.eur_foil);
-        const usdRaw = isFoil ? (scry.prices.usd_foil || scry.prices.usd) : (scry.prices.usd || scry.prices.usd_foil);
+        const eurRaw = isEtched
+          ? (scry.prices.eur_etched || scry.prices.eur_foil || scry.prices.eur)
+          : isFoil
+            ? (scry.prices.eur_foil || scry.prices.eur)
+            : (scry.prices.eur || scry.prices.eur_foil);
+        const usdRaw = isEtched
+          ? (scry.prices.usd_etched || scry.prices.usd_foil || scry.prices.usd)
+          : isFoil
+            ? (scry.prices.usd_foil || scry.prices.usd)
+            : (scry.prices.usd || scry.prices.usd_foil);
         const pEur = Number(eurRaw) > 0 ? Number(eurRaw) : (Number(usdRaw) > 0 ? Number((Number(usdRaw) * 0.92).toFixed(2)) : 0);
         if (pEur > 0) {
           result.cmTrend = pEur;
@@ -1346,13 +1392,16 @@ async function handleScannerRequest(req, res, ctx) {
         })(),
         finish: payload.finish ? String(payload.finish).trim() : undefined,
         edition: String(payload.edition || defaultEdition).trim() || defaultEdition,
-        artVariant: String(payload.artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard',
+        artVariant: gameId === 'mtg'
+          ? (String(payload.artVariant || '').trim().toLowerCase() || 'standard')
+          : (String(payload.artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard'),
         language,
         languageIso,
         passcode: payload.passcode || null,
         printedTotal: payload.printedTotal !== undefined && payload.printedTotal !== null ? Number(payload.printedTotal) : null,
-        imageUrl: payload.imageUrl || '',
-        imageUrlLarge: payload.imageUrlLarge || payload.imageUrl || '',
+        imageUrl: String(payload.imageUrl || '').replace(/^http:\/\//i, 'https://'),
+        imageUrlLarge: String(payload.imageUrlLarge || payload.imageUrl || '').replace(/^http:\/\//i, 'https://'),
+        scryfallId: payload.scryfallId || payload.externalIds?.scryfallId || null,
         cardType: payload.cardType || '',
         attribute: payload.attribute || '',
         hp: payload.hp !== undefined && payload.hp !== null ? Number(payload.hp) : undefined,
@@ -1519,6 +1568,128 @@ async function handleScannerRequest(req, res, ctx) {
           } catch (_) {
             // Set non ancora indicizzato su YGOPRODeck: prosegue senza errore bloccante
           }
+        }
+      }
+
+      // 1c. Per Magic: The Gathering (mtg), interroga Scryfall con immagini https:// garantite
+      if (gameId === 'mtg' && mergedByKey.size < limit) {
+        try {
+          let scryfallCards = [];
+          const codeMatch = /^([A-Za-z0-9]{2,5})[\s-]+(\d+[A-Za-z★]*)$/.exec(q);
+          if (codeMatch) {
+            const setLower = codeMatch[1].toLowerCase();
+            const normCol = normalizeMtgCollectorNumber(codeMatch[2]);
+            let exactScry = await fetchScryfallJson(
+              `https://api.scryfall.com/cards/${encodeURIComponent(setLower)}/${encodeURIComponent(normCol.normalized)}`
+            );
+            if ((!exactScry || exactScry.object !== 'card') && normCol.raw && normCol.raw !== normCol.normalized) {
+              exactScry = await fetchScryfallJson(
+                `https://api.scryfall.com/cards/${encodeURIComponent(setLower)}/${encodeURIComponent(normCol.raw)}`
+              );
+            }
+            if (exactScry && exactScry.object === 'card') {
+              scryfallCards = [exactScry];
+            }
+          }
+
+          if (scryfallCards.length === 0) {
+            const searchRes = await fetchScryfallJson(
+              `https://api.scryfall.com/cards/search?q=${encodeURIComponent(q)}&unique=prints`
+            );
+            if (Array.isArray(searchRes?.data) && searchRes.data.length > 0) {
+              scryfallCards = searchRes.data;
+            }
+          }
+
+          if (scryfallCards.length === 0) {
+            const fuzzyCard = await fetchScryfallJson(
+              `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(q)}`
+            );
+            if (fuzzyCard && fuzzyCard.object === 'card') {
+              scryfallCards = [fuzzyCard];
+            }
+          }
+
+          if (scryfallCards.length > 0) {
+            sourceUsed = localResults.length > 0 ? 'local+scryfall' : 'scryfall';
+            for (const sc of scryfallCards) {
+              const imgs = extractScryfallImages(sc);
+              const finishes = Array.isArray(sc.finishes) && sc.finishes.length > 0 ? sc.finishes : ['nonfoil', 'foil'];
+              const treatment = deriveMtgTreatment(sc);
+              const sCode = String(sc.set || '').toUpperCase();
+              const colNum = String(sc.collector_number || '');
+              const rarityCap = String(sc.rarity || 'rare');
+              const rarityLabel = rarityCap.charAt(0).toUpperCase() + rarityCap.slice(1);
+              const defaultFin = finishes.includes('nonfoil')
+                ? 'Non-Foil'
+                : formatMtgFinishLabel(finishes[0]);
+              const availableFinishes = finishes.map((f) => formatMtgFinishLabel(f));
+
+              const printObj = {
+                printKey: `mtg_${sc.id}`,
+                gameId: 'mtg',
+                scryfallId: sc.id,
+                cardName: sc.printed_name || sc.name,
+                englishName: sc.name,
+                setCode: sCode,
+                setName: sc.set_name || sCode,
+                collectorNumber: colNum,
+                printedCode: `${sCode} ${colNum}`.trim(),
+                printedTotal: sc.card_count || null,
+                rarity: rarityLabel,
+                finishes,
+                availableFinishes,
+                defaultFinish: defaultFin,
+                availableEditions: ['Standard'],
+                defaultEdition: 'Standard',
+                treatmentLabel: treatment.treatmentLabel,
+                artVariant: treatment.artVariant,
+                imageUrl: imgs.imageUrl,
+                imageUrlLarge: imgs.imageUrlLarge,
+                priceEur: sc.prices?.eur ? Number(sc.prices.eur) : null,
+                priceFoilEur: sc.prices?.eur_foil ? Number(sc.prices.eur_foil) : null,
+                externalIds: { scryfallId: sc.id }
+              };
+
+              const key = String(sc.oracle_id || sc.name || '').toLowerCase();
+              if (!mergedByKey.has(key)) {
+                if (mergedByKey.size >= limit) continue;
+                mergedByKey.set(key, {
+                  id: sc.oracle_id || sc.id,
+                  gameId: 'mtg',
+                  name: sc.printed_name || sc.name,
+                  englishName: sc.name,
+                  subtitle: [sc.type_line, sCode].filter(Boolean).join(' • ') || 'MTG',
+                  imageUrl: imgs.imageUrl,
+                  imageUrlLarge: imgs.imageUrlLarge,
+                  scryfallId: sc.id,
+                  setCode: sCode,
+                  collectorNumber: colNum,
+                  rarity: rarityLabel,
+                  finishes,
+                  treatmentLabel: treatment.treatmentLabel,
+                  passcode: null,
+                  cardType: sc.type_line || '',
+                  attribute: Array.isArray(sc.colors) ? sc.colors.join('/') : '',
+                  hp: null,
+                  oracleText: sc.oracle_text || sc.card_faces?.[0]?.oracle_text || '',
+                  prints: [printObj],
+                  printsFetchRef: null,
+                  source: 'scryfall'
+                });
+              } else {
+                const existing = mergedByKey.get(key);
+                if (!existing.imageUrl && imgs.imageUrl) existing.imageUrl = imgs.imageUrl;
+                if (!existing.imageUrlLarge && imgs.imageUrlLarge) existing.imageUrlLarge = imgs.imageUrlLarge;
+                const seenPrintKeys = new Set((existing.prints || []).map((p) => p.printKey));
+                if (!seenPrintKeys.has(printObj.printKey)) {
+                  existing.prints.push(printObj);
+                }
+              }
+            }
+          }
+        } catch (err) {
+          warning = warning || `Scryfall non disponibile (${err.message})`;
         }
       }
 
@@ -1989,8 +2160,10 @@ async function handleScannerRequest(req, res, ctx) {
         setCode,
         code,
         rarity,
+        finish = null,
         edition,
         artVariant = null,
+        scryfallId = null,
         blueprintId = null,
         cardtraderBlueprintId = null,
         language = 'Italiano (ITA)',
@@ -2383,18 +2556,24 @@ async function handleScannerRequest(req, res, ctx) {
         const rawReqRarity = rarity ? String(rarity).trim() : '';
         const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
         const requestedArtVariant = artVariant
-          ? (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard')
+          ? (variantObj.gameId === 'mtg'
+            ? (String(artVariant).trim().toLowerCase() || 'standard')
+            : (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
           : (variantObj.artVariant || 'standard');
         const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
+        const requestedScryfallId = scryfallId || variantObj.externalIds?.scryfallId || null;
+        const requestedFinish = finish ? String(finish).trim() : '';
         const editionChanged = Boolean(edition && edition !== variantObj.edition);
         const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
+        const finishChanged = Boolean(requestedFinish && requestedFinish !== variantObj.finish);
         const artChanged = requestedArtVariant !== (variantObj.artVariant || 'standard');
         const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
-        if (editionChanged || rarityChanged || artChanged || bpChanged) {
+        const scryChanged = Boolean(requestedScryfallId && requestedScryfallId !== variantObj.externalIds?.scryfallId);
+        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
           const nextRarity = requestedRarity || variantObj.rarity;
-          const nextFinish = rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish;
+          const nextFinish = requestedFinish || (rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish);
           const up = store.upsertCatalogChain({
             game: variantObj.gameId,
             name: concept.localizedNames?.it || concept.canonicalName,
@@ -2412,6 +2591,7 @@ async function handleScannerRequest(req, res, ctx) {
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
             blueprintId: requestedBpId,
+            scryfallId: requestedScryfallId,
             cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
             cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
             ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),
@@ -2564,13 +2744,16 @@ async function handleScannerRequest(req, res, ctx) {
           expansionCode: resolvedCode,
           code: resolvedCode,
           rarity: rarity || 'Common',
-          finish: 'Standard',
-          edition: edition || '1st Edition',
-          artVariant: String(artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard',
+          finish: finish || (resolvedGame === 'mtg' ? 'Non-Foil' : 'Standard'),
+          edition: edition || (resolvedGame === 'mtg' ? 'Standard' : '1st Edition'),
+          artVariant: resolvedGame === 'mtg'
+            ? (String(artVariant || '').trim().toLowerCase() || 'standard')
+            : (String(artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard'),
+          scryfallId: scryfallId || null,
           blueprintId: cardtraderBlueprintId || blueprintId || null,
           language,
-          imageUrl: imageUrl || '',
-          imageUrlLarge: imageUrlLarge || ''
+          imageUrl: String(imageUrl || '').replace(/^http:\/\//i, 'https://'),
+          imageUrlLarge: String(imageUrlLarge || imageUrl || '').replace(/^http:\/\//i, 'https://')
         });
         const createdVariant = up.variant;
         const commitRes = store.addOrUpdateInventory({
@@ -2656,18 +2839,24 @@ async function handleScannerRequest(req, res, ctx) {
         const rawReqRarity = rarity ? String(rarity).trim() : '';
         const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
         const requestedArtVariant = artVariant
-          ? (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard')
+          ? (variantObj.gameId === 'mtg'
+            ? (String(artVariant).trim().toLowerCase() || 'standard')
+            : (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
           : (variantObj.artVariant || 'standard');
         const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
+        const requestedScryfallId = scryfallId || variantObj.externalIds?.scryfallId || null;
+        const requestedFinish = finish ? String(finish).trim() : '';
         const editionChanged = Boolean(edition && edition !== variantObj.edition);
         const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
+        const finishChanged = Boolean(requestedFinish && requestedFinish !== variantObj.finish);
         const artChanged = requestedArtVariant !== (variantObj.artVariant || 'standard');
         const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
-        if (editionChanged || rarityChanged || artChanged || bpChanged) {
+        const scryChanged = Boolean(requestedScryfallId && requestedScryfallId !== variantObj.externalIds?.scryfallId);
+        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
           const nextRarity = requestedRarity || variantObj.rarity;
-          const nextFinish = rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish;
+          const nextFinish = requestedFinish || (rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish);
           const up = store.upsertCatalogChain({
             game: variantObj.gameId,
             name: concept.localizedNames?.it || concept.canonicalName,
@@ -2685,6 +2874,7 @@ async function handleScannerRequest(req, res, ctx) {
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
             blueprintId: requestedBpId,
+            scryfallId: requestedScryfallId,
             cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
             cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
             ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),
