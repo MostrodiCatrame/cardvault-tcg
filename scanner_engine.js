@@ -19,6 +19,7 @@ const {
   extractScryfallImages: serviceExtractScryfallImages,
   extractScryfallMechanics
 } = require('./tcg_architecture/mtg_scryfall_service');
+const riftboundDotggService = require('./tcg_architecture/riftbound_dotgg_service');
 
 const envGeminiModel = String(process.env.GEMINI_MODEL || '').trim();
 const GEMINI_MODEL = envGeminiModel && envGeminiModel !== 'gemini-2.5-flash' ? envGeminiModel : 'gemini-3.1-flash-lite';
@@ -347,6 +348,33 @@ function buildGeminiPrompts(promptGameId) {
     return { systemInstruction: mtgSystemInstruction, userPrompt: mtgUserPrompt };
   }
 
+  if (promptGameId === 'riftbound') {
+    const rbSystemInstruction =
+      'You are a high-precision Riftbound TCG Trading Card OCR engine tolerant to glare, foil reflections, full-art/alt-art layouts, and slight tilt. ' +
+      'Read ONLY the single main, largest, most central card in the frame; ignore any secondary, partial, or background cards and ignore effect/flavor body text. ' +
+      'CRITICAL CHARACTER DISAMBIGUATION for bottom-left setCode and collectorNumber: ' +
+      'never confuse 0 vs O vs 8 vs B, 1 vs I vs L, 5 vs S, 2 vs Z. ' +
+      'Never hallucinate unreadable characters: if glare or cropping hides part of a code, leave that field as "" and set collectorConfidence to "low" or "medium". ' +
+      'Return STRICT JSON only matching: ' +
+      '{ "cards": [{ "name": "", "setCode": "", "collectorNumber": "", "rarityHint": "", "bottomSymbol": "", "language": "EN", "collectorConfidence": "high|medium|low", "confidence": "high|medium|low" }] }.';
+
+    const rbUserPrompt =
+      'Active gameId: "riftbound". Riftbound TCG card OCR. ' +
+      'Inspect the bottom-left corner AND the card title at the center of the card carefully and return STRICT JSON: ' +
+      '{ "cards": [{ ' +
+      '"name": "main card name read at the center of the card (handle multi-line titles, Name - Subtitle format, and full-art/alt-art cards)", ' +
+      '"setCode": "3-4 char set code at bottom-left (e.g. OGN, SFD, UNL, LGC, VEN), or empty string if absent/unreadable", ' +
+      '"collectorNumber": "collector number at bottom-left preserving any letter/symbol suffix or slash (e.g. 029, 029/221, 255, R02A, 029a, 029★)", ' +
+      '"rarityHint": "visible rarity or symbol if readable, else empty string", ' +
+      '"bottomSymbol": "\\"star\\" if ★/foil/special stamp appears at bottom, \\"dot\\" if • appears, otherwise empty string", ' +
+      '"language": "language code if readable (EN, IT, CN, JP, etc.), default EN", ' +
+      '"collectorConfidence": "high|medium|low reliability of reading the bottom-left corner", ' +
+      '"confidence": "high|medium|low overall confidence" ' +
+      '}] }.';
+
+    return { systemInstruction: rbSystemInstruction, userPrompt: rbUserPrompt };
+  }
+
   const systemInstruction =
     'You are a high-precision Trading Card Game (TCG) OCR engine tolerant to glare, foil reflections, and slight tilt. ' +
     'Read ONLY the single main, largest, most central card in the frame; ignore any secondary, partial, or background cards and ignore lore/effect body text. ' +
@@ -392,7 +420,7 @@ function normalizeEdition(gameId, rawEdition) {
   if (/limit/i.test(ed)) return 'Limited Edition';
   if (/1st|1[ªa°]?\s*ed/i.test(ed)) return '1st Edition';
   if (/unlim/i.test(ed)) return 'Unlimited';
-  if (gameId === 'mtg') return 'Standard';
+  if (gameId === 'mtg' || gameId === 'riftbound') return 'Standard';
   return ed || 'Unlimited';
 }
 
@@ -409,7 +437,9 @@ function parseCardEntry(gameId, rawCard) {
   let collectorNumber = null;
   let printedTotalY = null;
   let fullPrintedCode = null;
-  let languageIso = normalizeLanguageIso(rawCard?.language);
+  let languageIso = rawCard?.language
+    ? normalizeLanguageIso(rawCard.language)
+    : (storeGameId === 'riftbound' ? 'en' : 'it');
 
   const combined = [rawSet, rawNum].filter(Boolean).join(rawSet.includes('-') || !rawNum ? '' : '-');
 
@@ -454,6 +484,14 @@ function parseCardEntry(gameId, rawCard) {
     } else if (rawNum) {
       collectorNumber = rawNum.toUpperCase();
     }
+  } else if (storeGameId === 'riftbound') {
+    if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
+    const normRift = riftboundDotggService.normalizeRiftboundCollectorNumber(rawNum, setCode || '');
+    if (normRift.raw) {
+      collectorNumber = normRift.base || normRift.raw.toUpperCase();
+      if (normRift.printedTotalY) printedTotalY = normRift.printedTotalY;
+      if (setCode && collectorNumber) fullPrintedCode = `${setCode}-${collectorNumber}`;
+    }
   } else {
     if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
     if (rawNum) collectorNumber = rawNum.toUpperCase();
@@ -490,8 +528,11 @@ function parseCardEntry(gameId, rawCard) {
     hpNumber: Number(rawCard?.hp) > 0 ? Number(rawCard.hp) : null,
     setCode,
     collectorNumber,
-    rawCollectorNumber: storeGameId === 'mtg' ? normalizeMtgCollectorNumber(rawNum).raw : null,
+    rawCollectorNumber: storeGameId === 'mtg'
+      ? normalizeMtgCollectorNumber(rawNum).raw
+      : (storeGameId === 'riftbound' ? (rawNum || null) : null),
     rarityLetter,
+    rarityHint: String(rawCard?.rarityHint || '').trim(),
     bottomSymbol,
     fullPrintedCode,
     printedTotalY,
@@ -954,7 +995,7 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
     hp: extracted.hpNumber
   });
 
-  if (preCheck.level === 1 && preCheck.slots.length > 0 && preCheck.slots[0].variants.length > 0) {
+  if (storeGameId !== 'riftbound' && preCheck.level === 1 && preCheck.slots.length > 0 && preCheck.slots[0].variants.length > 0) {
     if (conceptMatchesOcrName(preCheck.slots[0].concept, ...searchNames)) {
       if (String(preCheck.slots[0].setName || '').includes('(da confermare)')) {
         extracted.setNotInCatalog = true;
@@ -1320,6 +1361,110 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       }
     }
     catalogStore.save();
+  } else if (storeGameId === 'riftbound') {
+    const catalog = await riftboundDotggService.getCatalog();
+    const lookup = riftboundDotggService.lookupRiftboundCatalog({
+      setCode: extracted.setCode || '',
+      collectorNumber: extracted.collectorNumber || extracted.rawCollectorNumber || '',
+      name: extracted.printedName || '',
+      englishName: extracted.canonicalEnglishName || '',
+      collectorConfidence: extracted.collectorConfidence || 'medium',
+      catalog
+    });
+
+    if (lookup.crossCheckMismatch) {
+      extracted.crossCheckMismatch = true;
+      extracted.printDoubt = true;
+    }
+
+    const rbCards = Array.isArray(lookup.cards) ? lookup.cards : [];
+    if (rbCards.length > 0) {
+      extracted.riftboundMatchedBy = lookup.matchedBy || 'name';
+      extracted.riftboundPrintVariants = rbCards.map((c) => {
+        const idParts = String(c.id || '').split('-');
+        const cSetCode = String(idParts[0] || '').toUpperCase();
+        const cColNum = String(idParts.slice(1).join('-') || '').toUpperCase();
+        const finishes = riftboundDotggService.deriveRiftboundFinishes(c);
+        const treatment = riftboundDotggService.deriveRiftboundTreatment(c, cColNum);
+        const normP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Normale');
+        const foilP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Foil');
+        const imgHttps = ensureHttpsUrl(c.imageUrl);
+        return {
+          dotggId: c.id,
+          code: c.id,
+          setCode: cSetCode,
+          setName: c.setName || cSetCode,
+          collectorNumber: cColNum,
+          name: c.name,
+          rarity: c.rarity || 'Common',
+          domains: Array.isArray(c.domains) ? c.domains : [],
+          cardType: Array.isArray(c.type) ? c.type : [],
+          supertype: c.supertype || '',
+          finishes,
+          treatmentLabel: treatment.treatmentLabel,
+          artVariant: treatment.artVariant,
+          imageUrl: imgHttps,
+          imageUrlLarge: imgHttps,
+          cmPrice: Number(c.cmPrice || 0),
+          cmFoilPrice: Number(c.cmFoilPrice || 0),
+          eurPrice: normP.eurPrice > 0 ? normP.eurPrice : null,
+          eurFoilPrice: foilP.eurPrice > 0 ? foilP.eurPrice : null,
+          isEstimate: Boolean(normP.isEstimate || foilP.isEstimate),
+          banned: Boolean(c.banned)
+        };
+      });
+
+      const primaryFinishes = extracted.riftboundPrintVariants[0].finishes || ['Normale'];
+      if (extracted.bottomSymbol === 'star' || (primaryFinishes.length === 1 && primaryFinishes[0] === 'Foil')) {
+        extracted.riftboundSuggestedFinish = 'Foil';
+      } else {
+        extracted.riftboundSuggestedFinish = 'Normale';
+      }
+
+      if (lookup.exactCard) {
+        const exParts = String(lookup.exactCard.id || '').split('-');
+        if (exParts[0]) extracted.setCode = exParts[0].toUpperCase();
+        if (exParts.length > 1) extracted.collectorNumber = exParts.slice(1).join('-').toUpperCase();
+        if (lookup.exactCard.name) extracted.canonicalEnglishName = lookup.exactCard.name;
+      }
+
+      for (const pv of extracted.riftboundPrintVariants.slice(0, 8)) {
+        for (const fin of pv.finishes) {
+          const rbPrice = riftboundDotggService.extractRiftboundPriceByFinish(
+            { cmPrice: pv.cmPrice, cmFoilPrice: pv.cmFoilPrice },
+            fin
+          );
+          const unitP = rbPrice.unitPrice > 0 ? rbPrice.unitPrice : (fin === 'Foil' ? (pv.eurFoilPrice || 0) : (pv.eurPrice || 0));
+          const isEst = rbPrice.unitPrice > 0 ? rbPrice.isEstimate : pv.isEstimate;
+          catalogStore.upsertCatalogChain({
+            game: 'riftbound',
+            name: extracted.printedName || pv.name,
+            englishName: pv.name,
+            expansion: pv.setName || pv.setCode,
+            expansionCode: pv.setCode,
+            collectorNumber: pv.collectorNumber,
+            code: pv.code,
+            rarity: pv.rarity || 'Common',
+            finish: fin,
+            edition: 'Standard',
+            artVariant: pv.artVariant,
+            dotggId: pv.dotggId,
+            cardType: Array.isArray(pv.cardType) ? pv.cardType.join(' ') : String(pv.cardType || ''),
+            attribute: Array.isArray(pv.domains) ? pv.domains.join(', ') : '',
+            imageUrl: pv.imageUrl,
+            imageUrlLarge: pv.imageUrlLarge,
+            cmMin: unitP,
+            cmTrend: unitP,
+            marketAvgEur: unitP,
+            cmIsEstimate: Boolean(isEst),
+            priceSource: isEst ? 'dotgg_usd_est' : 'dotgg_cm',
+            pricingVersion: 5,
+            languageIso: langIso
+          });
+        }
+      }
+      catalogStore.save();
+    }
   } else if (storeGameId === 'pokemon') {
     const qName = (ocrName || '').replace(/\s+(ex|EX|GX|V|VMAX|VSTAR)$/i, '').trim();
     if (qName) {
@@ -1572,13 +1717,15 @@ async function resolveCandidatesAndConfidenceBand({
   const primarySlot = slotCandidates[0];
   const primaryVariants = primarySlot.variants;
 
-  if (storeGameId !== 'mtg') {
+  if (storeGameId !== 'mtg' && storeGameId !== 'riftbound') {
     scheduleAsyncCardTraderEnrichment(primaryVariants, langMeta.label, catalogStore, helpers);
   }
 
   let printVariants = [];
   if (storeGameId === 'mtg' && Array.isArray(extracted.mtgPrintVariants) && extracted.mtgPrintVariants.length > 0) {
     printVariants = extracted.mtgPrintVariants;
+  } else if (storeGameId === 'riftbound' && Array.isArray(extracted.riftboundPrintVariants) && extracted.riftboundPrintVariants.length > 0) {
+    printVariants = extracted.riftboundPrintVariants;
   } else if (typeof helpers?.listCardTraderPrintVariants === 'function') {
     try {
       printVariants = await helpers.listCardTraderPrintVariants({
@@ -1646,7 +1793,9 @@ async function resolveCandidatesAndConfidenceBand({
   let needsReview = confidenceBand !== 'A';
   let reviewReason = null;
   let suggestedArtVariant = null;
-  const suggestedFinish = storeGameId === 'mtg' ? (extracted.mtgSuggestedFinish || 'nonfoil') : null;
+  const suggestedFinish = storeGameId === 'mtg'
+    ? (extracted.mtgSuggestedFinish || 'nonfoil')
+    : (storeGameId === 'riftbound' ? (extracted.riftboundSuggestedFinish || 'Normale') : null);
 
   if (storeGameId === 'mtg' && printVariants.length > 0) {
     const matchedBy = extracted.mtgMatchedBy || 'name';
@@ -1675,6 +1824,35 @@ async function resolveCandidatesAndConfidenceBand({
       bandReason = matchedBy === 'code'
         ? 'MTG • Più stampe/trattamenti trovati nel set — conferma versione e finish.'
         : 'MTG • Identificazione per nome o codice incerto — verifica stampa, trattamento e finish.';
+    }
+  } else if (storeGameId === 'riftbound' && printVariants.length > 0) {
+    const matchedBy = extracted.riftboundMatchedBy || 'name';
+    const primaryPrint = printVariants[0];
+    const finishes = Array.isArray(primaryPrint.finishes) ? primaryPrint.finishes : [];
+    const matchingVar = primaryVariants.find(
+      (v) => String(v.finish || '').toLowerCase() === String(suggestedFinish || '').toLowerCase()
+    );
+    if (matchingVar) {
+      preselectedVariantId = matchingVar.variantId;
+    }
+
+    if (matchedBy === 'code' && printVariants.length === 1 && finishes.length === 1 && extracted.collectorConfidence !== 'low') {
+      confidenceBand = 'A';
+      needsReview = false;
+      reviewReason = null;
+      bandReason = 'Riftbound • Stampa e finish univoci confermati da codice set + numero.';
+    } else if (printVariants.length === 1 && finishes.length > 1) {
+      confidenceBand = 'B';
+      needsReview = true;
+      reviewReason = 'riftbound_finish_selection';
+      bandReason = 'Riftbound • Mono-stampa nel set con più finiture disponibili — conferma il finish.';
+    } else {
+      confidenceBand = 'B';
+      needsReview = true;
+      reviewReason = matchedBy === 'code' ? 'riftbound_multiple_printings' : 'riftbound_code_uncertain';
+      bandReason = matchedBy === 'code'
+        ? 'Riftbound • Più varianti/stampe trovate — conferma versione e finish.'
+        : 'Riftbound • Identificazione per nome o codice incerto — verifica stampa e finish.';
     }
   } else if (printVariants.length > 0) {
     const selectedVar = primaryVariants.find((v) => v.variantId === preselectedVariantId) || primaryVariants[0];
@@ -1748,7 +1926,9 @@ async function resolveCandidatesAndConfidenceBand({
     looksExtendedArt: extracted.looksExtendedArt ?? null,
     printVariants,
     ...(suggestedFinish ? { suggestedFinish } : {}),
-    ...(extracted.mtgMatchedBy ? { matchedBy: extracted.mtgMatchedBy } : {}),
+    ...(extracted.mtgMatchedBy || extracted.riftboundMatchedBy
+      ? { matchedBy: extracted.mtgMatchedBy || extracted.riftboundMatchedBy }
+      : {}),
     needsReview,
     ...(reviewReason ? { reviewReason } : {}),
     ...(suggestedArtVariant ? { suggestedArtVariant } : {})
@@ -1763,7 +1943,9 @@ async function resolveCandidatesAndConfidenceBand({
     ...(reviewReason ? { reviewReason } : {}),
     ...(suggestedArtVariant ? { suggestedArtVariant } : {}),
     ...(suggestedFinish ? { suggestedFinish } : {}),
-    ...(extracted.mtgMatchedBy ? { matchedBy: extracted.mtgMatchedBy } : {}),
+    ...(extracted.mtgMatchedBy || extracted.riftboundMatchedBy
+      ? { matchedBy: extracted.mtgMatchedBy || extracted.riftboundMatchedBy }
+      : {}),
     looksExtendedArt: extracted.looksExtendedArt ?? null,
     printVariants,
     preselectedVariantId,

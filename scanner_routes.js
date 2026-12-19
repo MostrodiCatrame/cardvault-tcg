@@ -1083,7 +1083,8 @@ async function handleScannerRequest(req, res, ctx) {
   if (
     !urlPath.startsWith('/api/scanner') &&
     !urlPath.startsWith('/api/arch') &&
-    !urlPath.startsWith('/api/catalog')
+    !urlPath.startsWith('/api/catalog') &&
+    urlPath !== '/api/riftbound/cards/search'
   ) {
     return false;
   }
@@ -1822,7 +1823,8 @@ async function handleScannerRequest(req, res, ctx) {
       }
 
       const defaultEdition = gameId === 'yugioh' ? '1st Edition' : 'Standard';
-      const language = String(payload.language || 'Italiano (ITA)').trim() || 'Italiano (ITA)';
+      const defaultLang = gameId === 'riftbound' ? 'Inglese (EN)' : 'Italiano (ITA)';
+      const language = String(payload.language || defaultLang).trim() || defaultLang;
       const languageIso = String(payload.languageIso || (/en/i.test(language) ? 'en' : 'it')).trim().toLowerCase();
 
       const expansionCode = String(payload.expansionCode || 'MISC').trim().toUpperCase() || 'MISC';
@@ -1844,7 +1846,7 @@ async function handleScannerRequest(req, res, ctx) {
         })(),
         finish: payload.finish ? String(payload.finish).trim() : undefined,
         edition: String(payload.edition || defaultEdition).trim() || defaultEdition,
-        artVariant: gameId === 'mtg'
+        artVariant: (gameId === 'mtg' || gameId === 'riftbound')
           ? (String(payload.artVariant || '').trim().toLowerCase() || 'standard')
           : (String(payload.artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard'),
         language,
@@ -1854,6 +1856,9 @@ async function handleScannerRequest(req, res, ctx) {
         imageUrl: String(payload.imageUrl || '').replace(/^http:\/\//i, 'https://'),
         imageUrlLarge: String(payload.imageUrlLarge || payload.imageUrl || '').replace(/^http:\/\//i, 'https://'),
         scryfallId: payload.scryfallId || payload.externalIds?.scryfallId || null,
+        dotggId: payload.dotggId || payload.externalIds?.dotggId || null,
+        priceSource: payload.priceSource || undefined,
+        cmIsEstimate: payload.cmIsEstimate !== undefined ? Boolean(payload.cmIsEstimate) : undefined,
         cardType: payload.cardType || '',
         attribute: payload.attribute || '',
         hp: payload.hp !== undefined && payload.hp !== null ? Number(payload.hp) : undefined,
@@ -2145,7 +2150,102 @@ async function handleScannerRequest(req, res, ctx) {
         }
       }
 
-      // 2. Arricchimento esterno per Riftbound (JustTCG -> fallback CardTrader blueprints)
+      // 2. Arricchimento esterno per Riftbound (DotGG catalog in cache -> fallback JustTCG -> CardTrader)
+      if (gameId === 'riftbound' && mergedByKey.size < limit) {
+        try {
+          const catalog = await riftboundDotggService.getCatalog();
+          const qLower = q.toLowerCase();
+          const qNorm = riftboundDotggService.normalizeRiftboundName(q);
+          const dotggHits = [];
+          for (const c of catalog.cards || []) {
+            if (
+              c.id.toLowerCase().includes(qLower) ||
+              c.name.toLowerCase().includes(qLower) ||
+              (qNorm && c.normalizedName && c.normalizedName.includes(qNorm))
+            ) {
+              dotggHits.push(c);
+            }
+          }
+          if (dotggHits.length > 0) {
+            sourceUsed = localResults.length > 0 ? 'local+dotgg' : 'dotgg';
+            for (const c of dotggHits.slice(0, limit * 2)) {
+              const idParts = String(c.id || '').split('-');
+              const sCode = String(idParts[0] || '').toUpperCase();
+              const colNum = String(idParts.slice(1).join('-') || '').toUpperCase();
+              const finishes = riftboundDotggService.deriveRiftboundFinishes(c);
+              const treatment = riftboundDotggService.deriveRiftboundTreatment(c, colNum);
+              const normP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Normale');
+              const foilP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Foil');
+              const imgHttps = String(c.imageUrl || '').replace(/^http:\/\//i, 'https://');
+              const printObj = {
+                printKey: `dotgg__${c.id}`,
+                gameId: 'riftbound',
+                dotggId: c.id,
+                cardName: c.name,
+                englishName: c.name,
+                setCode: sCode,
+                setName: c.setName || sCode,
+                collectorNumber: colNum,
+                printedCode: c.id,
+                printedTotal: null,
+                rarity: c.rarity || 'Common',
+                finishes,
+                availableFinishes: finishes,
+                defaultFinish: finishes[0] || 'Normale',
+                availableEditions: ['Standard'],
+                defaultEdition: 'Standard',
+                artVariant: treatment.artVariant,
+                treatmentLabel: treatment.treatmentLabel,
+                imageUrl: imgHttps,
+                imageUrlLarge: imgHttps,
+                cmPrice: Number(c.cmPrice || 0),
+                cmFoilPrice: Number(c.cmFoilPrice || 0),
+                priceEur: normP.eurPrice > 0 ? normP.eurPrice : null,
+                priceFoilEur: foilP.eurPrice > 0 ? foilP.eurPrice : null,
+                isEstimate: Boolean(normP.isEstimate || foilP.isEstimate),
+                externalIds: { dotggId: c.id }
+              };
+              const groupKey = String(c.name || '').toLowerCase();
+              if (!mergedByKey.has(groupKey)) {
+                mergedByKey.set(groupKey, {
+                  id: `dotgg__${c.id}`,
+                  dotggId: c.id,
+                  gameId: 'riftbound',
+                  name: c.name,
+                  englishName: c.name,
+                  subtitle: [Array.isArray(c.type) ? c.type.join(' ') : c.type, c.rarity].filter(Boolean).join(' • ') || 'Riftbound',
+                  imageUrl: imgHttps,
+                  imageUrlLarge: imgHttps,
+                  setCode: sCode,
+                  collectorNumber: colNum,
+                  rarity: c.rarity || 'Common',
+                  finishes,
+                  cmPrice: Number(c.cmPrice || 0),
+                  cmFoilPrice: Number(c.cmFoilPrice || 0),
+                  passcode: null,
+                  cardType: Array.isArray(c.type) ? c.type.join(' ') : '',
+                  attribute: Array.isArray(c.domains) ? c.domains.join(', ') : '',
+                  hp: null,
+                  oracleText: c.effect || '',
+                  prints: [printObj],
+                  printsFetchRef: null,
+                  source: 'dotgg_catalog'
+                });
+              } else {
+                const existing = mergedByKey.get(groupKey);
+                const existingCodes = new Set((existing.prints || []).map((p) => p.printedCode));
+                if (!existingCodes.has(printObj.printedCode)) {
+                  existing.prints.push(printObj);
+                }
+              }
+              if (mergedByKey.size >= limit) break;
+            }
+          }
+        } catch (err) {
+          warning = `DotGG Riftbound non disponibile (${err.message})`;
+        }
+      }
+
       if (gameId === 'riftbound' && mergedByKey.size < limit) {
         let fetchedExternal = false;
         try {
@@ -2209,6 +2309,75 @@ async function handleScannerRequest(req, res, ctx) {
       });
 
       sendJson(res, 200, responsePayload);
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  // 2d. Ricerca Manuale Riftbound (DotGG catalog con miniature WebP, finishes e prezzi EUR)
+  if (urlPath === '/api/riftbound/cards/search' && req.method === 'GET') {
+    try {
+      const q = String(parsedUrl.searchParams.get('q') || '').trim();
+      const setFilter = String(parsedUrl.searchParams.get('set') || parsedUrl.searchParams.get('setCode') || '').trim().toUpperCase();
+      const limit = Math.min(100, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '40', 10) || 40));
+
+      const catalog = await riftboundDotggService.getCatalog();
+      const qLower = q.toLowerCase();
+      const qNorm = riftboundDotggService.normalizeRiftboundName(q);
+      const results = [];
+
+      for (const c of catalog.cards || []) {
+        const idParts = String(c.id || '').split('-');
+        const sCode = String(idParts[0] || '').toUpperCase();
+        if (setFilter && sCode !== setFilter) continue;
+        if (q) {
+          const matchesId = c.id.toLowerCase().includes(qLower);
+          const matchesName = c.name.toLowerCase().includes(qLower) || (qNorm && c.normalizedName && c.normalizedName.includes(qNorm));
+          const matchesSet = (c.setName || '').toLowerCase().includes(qLower);
+          if (!matchesId && !matchesName && !matchesSet) continue;
+        }
+        const colNum = String(idParts.slice(1).join('-') || '').toUpperCase();
+        const finishes = riftboundDotggService.deriveRiftboundFinishes(c);
+        const treatment = riftboundDotggService.deriveRiftboundTreatment(c, colNum);
+        const normP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Normale');
+        const foilP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Foil');
+        const imgHttps = String(c.imageUrl || '').replace(/^http:\/\//i, 'https://');
+        results.push({
+          dotggId: c.id,
+          id: c.id,
+          code: c.id,
+          name: c.name,
+          englishName: c.name,
+          setCode: sCode,
+          setName: c.setName || sCode,
+          collectorNumber: colNum,
+          rarity: c.rarity || 'Common',
+          finishes,
+          artVariant: treatment.artVariant,
+          treatmentLabel: treatment.treatmentLabel,
+          cmPrice: Number(c.cmPrice || 0),
+          cmFoilPrice: Number(c.cmFoilPrice || 0),
+          eurPrice: normP.eurPrice > 0 ? normP.eurPrice : null,
+          eurFoilPrice: foilP.eurPrice > 0 ? foilP.eurPrice : null,
+          isEstimate: Boolean(normP.isEstimate || foilP.isEstimate),
+          imageUrl: imgHttps,
+          imageUrlLarge: imgHttps,
+          domains: c.domains || [],
+          type: c.type || [],
+          supertype: c.supertype || '',
+          banned: Boolean(c.banned)
+        });
+        if (results.length >= limit) break;
+      }
+
+      sendJson(res, 200, {
+        success: true,
+        gameId: 'riftbound',
+        query: q,
+        results,
+        total: results.length
+      });
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
     }
@@ -2618,9 +2787,11 @@ async function handleScannerRequest(req, res, ctx) {
         edition,
         artVariant = null,
         scryfallId = null,
+        dotggId = null,
+        externalIds = null,
         blueprintId = null,
         cardtraderBlueprintId = null,
-        language = 'Italiano (ITA)',
+        language: rawLanguage = null,
         gameId = 'yugioh',
         expansion = '',
         imageUrl = '',
@@ -2661,6 +2832,8 @@ async function handleScannerRequest(req, res, ctx) {
       const norm = (v) => String(v || '').trim().toLowerCase();
       const normGame = (g) => normalizeCanonicalGameId(g);
       const canonicalGameId = normalizeCanonicalGameId(gameId);
+      const language = String(rawLanguage || (canonicalGameId === 'riftbound' ? 'Inglese (EN)' : 'Italiano (ITA)')).trim()
+        || (canonicalGameId === 'riftbound' ? 'Inglese (EN)' : 'Italiano (ITA)');
 
       const findLegacyCardIndex = (cardsList) => {
         const targetId = inventoryId || id || key;
@@ -3061,12 +3234,13 @@ async function handleScannerRequest(req, res, ctx) {
         const rawReqRarity = rarity ? String(rarity).trim() : '';
         const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
         const requestedArtVariant = artVariant
-          ? (variantObj.gameId === 'mtg'
+          ? ((variantObj.gameId === 'mtg' || variantObj.gameId === 'riftbound')
             ? (String(artVariant).trim().toLowerCase() || 'standard')
             : (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
           : (variantObj.artVariant || 'standard');
         const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
         const requestedScryfallId = scryfallId || variantObj.externalIds?.scryfallId || null;
+        const requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
         const requestedFinish = finish ? String(finish).trim() : '';
         const editionChanged = Boolean(edition && edition !== variantObj.edition);
         const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
@@ -3074,7 +3248,8 @@ async function handleScannerRequest(req, res, ctx) {
         const artChanged = requestedArtVariant !== (variantObj.artVariant || 'standard');
         const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
         const scryChanged = Boolean(requestedScryfallId && requestedScryfallId !== variantObj.externalIds?.scryfallId);
-        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged) {
+        const dotggChanged = Boolean(requestedDotggId && requestedDotggId !== variantObj.externalIds?.dotggId);
+        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged || dotggChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
           const nextRarity = requestedRarity || variantObj.rarity;
@@ -3097,6 +3272,7 @@ async function handleScannerRequest(req, res, ctx) {
             imageUrlLarge: concept.imageUrlLarge,
             blueprintId: requestedBpId,
             scryfallId: requestedScryfallId,
+            dotggId: requestedDotggId,
             cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
             cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
             ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),
@@ -3390,12 +3566,13 @@ async function handleScannerRequest(req, res, ctx) {
         const rawReqRarity = rarity ? String(rarity).trim() : '';
         const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
         const requestedArtVariant = artVariant
-          ? (variantObj.gameId === 'mtg'
+          ? ((variantObj.gameId === 'mtg' || variantObj.gameId === 'riftbound')
             ? (String(artVariant).trim().toLowerCase() || 'standard')
             : (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
           : (variantObj.artVariant || 'standard');
         const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
         const requestedScryfallId = scryfallId || variantObj.externalIds?.scryfallId || null;
+        const requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
         const requestedFinish = finish ? String(finish).trim() : '';
         const editionChanged = Boolean(edition && edition !== variantObj.edition);
         const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
@@ -3403,7 +3580,8 @@ async function handleScannerRequest(req, res, ctx) {
         const artChanged = requestedArtVariant !== (variantObj.artVariant || 'standard');
         const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
         const scryChanged = Boolean(requestedScryfallId && requestedScryfallId !== variantObj.externalIds?.scryfallId);
-        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged) {
+        const dotggChanged = Boolean(requestedDotggId && requestedDotggId !== variantObj.externalIds?.dotggId);
+        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged || dotggChanged) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
           const nextRarity = requestedRarity || variantObj.rarity;
@@ -3426,6 +3604,7 @@ async function handleScannerRequest(req, res, ctx) {
             imageUrlLarge: concept.imageUrlLarge,
             blueprintId: requestedBpId,
             scryfallId: requestedScryfallId,
+            dotggId: requestedDotggId,
             cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
             cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
             ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),

@@ -452,9 +452,263 @@ async function getCardPriceHistory(cardId) {
   return data;
 }
 
+function normalizeRiftboundCollectorNumber(rawNum, setCode = '') {
+  const rawInput = String(rawNum || '').trim();
+  if (!rawInput) return { raw: '', base: '', printedTotalY: null };
+
+  const slashIdx = rawInput.indexOf('/');
+  let basePart = rawInput;
+  let printedTotalY = null;
+  if (slashIdx > 0) {
+    basePart = rawInput.slice(0, slashIdx).trim();
+    const totalDigits = rawInput.slice(slashIdx + 1).replace(/\D/g, '');
+    if (totalDigits) {
+      const parsed = parseInt(totalDigits, 10);
+      if (Number.isFinite(parsed) && parsed > 0) printedTotalY = parsed;
+    }
+  }
+
+  let cleaned = basePart.replace(/[\s#★•]+/g, '').toUpperCase();
+  const cleanSet = String(setCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+  if (cleanSet && cleaned.startsWith(`${cleanSet}-`)) {
+    cleaned = cleaned.slice(cleanSet.length + 1);
+  }
+  return {
+    raw: basePart,
+    base: cleaned,
+    printedTotalY
+  };
+}
+
+function buildRiftboundIdCandidates(setCode, collectorNumber) {
+  const cleanSet = String(setCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+  const { base } = normalizeRiftboundCollectorNumber(collectorNumber, cleanSet);
+  if (!cleanSet || !base) return [];
+
+  const candidates = [];
+  const push = (id) => {
+    const u = String(id || '').toUpperCase();
+    if (u && !candidates.includes(u)) candidates.push(u);
+  };
+
+  // a) Exact ${SET}-${RAW}
+  push(`${cleanSet}-${base}`);
+
+  // b) Numeric (or digits + 1 letter suffix): 3-digit zero-pad and strip extra zeros
+  const m = /^0*(\d+)([A-Z])?$/i.exec(base);
+  if (m) {
+    const digitsNoZeros = m[1];
+    const suffix = (m[2] || '').toUpperCase();
+    const padded3 = digitsNoZeros.padStart(3, '0');
+    push(`${cleanSet}-${padded3}${suffix}`);
+    push(`${cleanSet}-${digitsNoZeros}${suffix}`);
+  }
+
+  return candidates;
+}
+
+function deriveRiftboundFinishes(card) {
+  if (!card || typeof card !== 'object') return ['Normale'];
+  const cmPrice = toNum(card.cmPrice);
+  const cmFoilPrice = toNum(card.cmFoilPrice);
+  const hasNormal = String(card.hasNormal ?? '');
+  const hasFoil = String(card.hasFoil ?? '');
+
+  const finishes = [];
+  // Do NOT hide 'Normale' just because hasNormal === '0' when cmPrice > 0
+  if (cmPrice > 0 || hasNormal === '1' || hasFoil !== '1') {
+    finishes.push('Normale');
+  }
+  if (cmFoilPrice > 0 || hasFoil === '1') {
+    finishes.push('Foil');
+  }
+  return finishes.length > 0 ? finishes : ['Normale'];
+}
+
+function deriveRiftboundTreatment(card, collectorNumber = '') {
+  const col = String(collectorNumber || '').toUpperCase();
+  const rar = String(card?.rarity || '').toLowerCase();
+  if (card?.promo || rar.includes('promo')) {
+    return { treatmentLabel: 'Promo', artVariant: 'promo' };
+  }
+  if (rar.includes('overnumbered') || rar.includes('showcase')) {
+    return { treatmentLabel: 'Showcase', artVariant: 'showcase' };
+  }
+  if (rar.includes('alt') || /[A-Z]$/.test(col)) {
+    return { treatmentLabel: 'Alt Art', artVariant: 'alt-art' };
+  }
+  return { treatmentLabel: 'Normal', artVariant: 'standard' };
+}
+
+function riftboundNamesCoherent(ocrNames, card) {
+  const normCard = card?.normalizedName || normalizeRiftboundName(card?.nameNormal || card?.name || '');
+  if (!normCard) return false;
+  const cardTokens = new Set(normCard.split(' ').filter(Boolean));
+  for (const rawName of ocrNames) {
+    const normOcr = normalizeRiftboundName(rawName);
+    if (!normOcr) continue;
+    if (normOcr === normCard || normCard.includes(normOcr) || normOcr.includes(normCard)) return true;
+    const ocrTokens = normOcr.split(' ').filter(Boolean);
+    if (ocrTokens.length === 0) continue;
+    let hits = 0;
+    for (const t of ocrTokens) {
+      if (cardTokens.has(t)) hits++;
+    }
+    const minLen = Math.min(ocrTokens.length, cardTokens.size);
+    if (minLen > 0 && hits / minLen >= 0.5) return true;
+  }
+  return false;
+}
+
+function collectRelatedRiftboundVariants(anchorCard, catalog, preferredSetCode = '') {
+  if (!anchorCard || !catalog) return [];
+  const anchorId = String(anchorCard.id || '').toUpperCase();
+  const anchorSet = String(preferredSetCode || anchorId.split('-')[0] || '').toUpperCase();
+  const anchorBaseNum = String(anchorId.split('-').slice(1).join('-') || '').replace(/[A-Z]+$/i, '');
+  const normName = anchorCard.normalizedName;
+
+  const seen = new Set([anchorId]);
+  const related = [anchorCard];
+
+  // Same normalizedName in same set
+  if (normName && catalog.byNormalizedName.has(normName)) {
+    for (const c of catalog.byNormalizedName.get(normName)) {
+      const cid = String(c.id || '').toUpperCase();
+      const cSet = cid.split('-')[0];
+      if (!seen.has(cid) && (!anchorSet || cSet === anchorSet)) {
+        seen.add(cid);
+        related.push(c);
+      }
+    }
+  }
+
+  // Same ${SET}-${NUM} base with different suffixes (alt-art/promo/showcase)
+  if (anchorSet && anchorBaseNum) {
+    const basePrefix = `${anchorSet}-${anchorBaseNum}`;
+    for (const c of catalog.cards || []) {
+      const cid = String(c.id || '').toUpperCase();
+      if (seen.has(cid)) continue;
+      if (cid.startsWith(basePrefix)) {
+        const rest = cid.slice(basePrefix.length);
+        if (rest === '' || /^[A-Z★]+$/i.test(rest)) {
+          seen.add(cid);
+          related.push(c);
+        }
+      }
+    }
+  }
+
+  return related;
+}
+
+function lookupRiftboundCatalog({ setCode = '', collectorNumber = '', name = '', englishName = '', collectorConfidence = 'medium', catalog }) {
+  if (!catalog || !catalog.byId) {
+    return { cards: [], matchedBy: null, exactCard: null, crossCheckMismatch: false };
+  }
+
+  const cleanSet = String(setCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+  const ocrNames = Array.from(new Set([englishName, name].map((s) => String(s || '').trim()).filter(Boolean)));
+  let exactCard = null;
+  let matchedBy = null;
+  let crossCheckMismatch = false;
+
+  // Priority 1 — Code (setCode + collectorNumber)
+  if (cleanSet && collectorNumber) {
+    const idCandidates = buildRiftboundIdCandidates(cleanSet, collectorNumber);
+    for (const cid of idCandidates) {
+      if (catalog.byId.has(cid)) {
+        const hit = catalog.byId.get(cid);
+        const shouldCheckName = ocrNames.length > 0 && collectorConfidence !== 'high';
+        if (!shouldCheckName || riftboundNamesCoherent(ocrNames, hit)) {
+          exactCard = hit;
+          matchedBy = 'code';
+        } else {
+          crossCheckMismatch = true;
+        }
+        break;
+      }
+    }
+  }
+
+  if (exactCard) {
+    const cards = collectRelatedRiftboundVariants(exactCard, catalog, cleanSet);
+    return { cards, matchedBy, exactCard, crossCheckMismatch };
+  }
+
+  // Priority 2 — Name at center (+ optional setCode)
+  if (ocrNames.length > 0) {
+    let nameMatches = [];
+    for (const qName of ocrNames) {
+      const norm = normalizeRiftboundName(qName);
+      if (!norm) continue;
+      if (catalog.byNormalizedName.has(norm)) {
+        nameMatches = [...catalog.byNormalizedName.get(norm)];
+        break;
+      }
+    }
+
+    // Token overlap fallback if 0 exact normalized matches
+    if (nameMatches.length === 0) {
+      const scored = [];
+      for (const qName of ocrNames) {
+        const norm = normalizeRiftboundName(qName);
+        const qTokens = norm.split(' ').filter(Boolean);
+        if (qTokens.length === 0) continue;
+        const qSet = new Set(qTokens);
+        for (const c of catalog.cards || []) {
+          const cNorm = c.normalizedName || '';
+          if (!cNorm) continue;
+          const cTokens = cNorm.split(' ').filter(Boolean);
+          if (cTokens.length === 0) continue;
+          let hits = 0;
+          for (const t of qSet) {
+            if (cTokens.includes(t)) hits++;
+          }
+          if (hits === 0) continue;
+          const union = new Set([...qTokens, ...cTokens]).size;
+          const jaccard = hits / union;
+          const contain = hits / Math.min(qSet.size, cTokens.length);
+          const score = Math.max(jaccard, contain * 0.85);
+          if (score >= 0.55) {
+            scored.push({ card: c, score });
+          }
+        }
+        if (scored.length > 0) break;
+      }
+      scored.sort((a, b) => b.score - a.score);
+      nameMatches = scored.slice(0, 12).map((s) => s.card);
+    }
+
+    if (nameMatches.length > 0) {
+      matchedBy = 'name';
+      if (cleanSet && !crossCheckMismatch) {
+        const inSet = nameMatches.filter((c) => String(c.id || '').toUpperCase().startsWith(`${cleanSet}-`));
+        const outSet = nameMatches.filter((c) => !String(c.id || '').toUpperCase().startsWith(`${cleanSet}-`));
+        nameMatches = [...inSet, ...outSet];
+      }
+      // Also pull related variants in the primary card's set
+      const related = collectRelatedRiftboundVariants(nameMatches[0], catalog, cleanSet || '');
+      const seen = new Set(related.map((c) => c.id.toUpperCase()));
+      for (const c of nameMatches) {
+        if (!seen.has(c.id.toUpperCase())) {
+          seen.add(c.id.toUpperCase());
+          related.push(c);
+        }
+      }
+      return { cards: related.slice(0, 12), matchedBy, exactCard: null, crossCheckMismatch };
+    }
+  }
+
+  return { cards: [], matchedBy: null, exactCard: null, crossCheckMismatch };
+}
+
 module.exports = {
   normalizeRiftboundName,
   normalizeRiftboundCard,
+  normalizeRiftboundCollectorNumber,
+  deriveRiftboundFinishes,
+  deriveRiftboundTreatment,
+  lookupRiftboundCatalog,
   extractRiftboundPriceByFinish,
   getSets,
   getCatalog,

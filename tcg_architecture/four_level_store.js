@@ -397,16 +397,32 @@ class FourLevelCatalogStore {
     const edition = raw.edition || '1st Edition';
     const finish = raw.finish || inferFinishFromRarity(rarity);
     const rawArt = String(raw.artVariant || '').trim().toLowerCase();
-    const artVariant = gameId === 'mtg'
+    const artVariant = (gameId === 'mtg' || gameId === 'riftbound')
       ? (rawArt && rawArt !== 'normal' ? rawArt : 'standard')
       : (rawArt === 'extended' ? 'extended' : 'standard');
     const baseVariantId = `${slotId}__${slugify(rarity)}__${slugify(edition)}`;
-    const variantId = gameId === 'mtg'
-      ? `${baseVariantId}__${slugify(finish)}${artVariant !== 'standard' ? `__${slugify(artVariant)}` : ''}`
-      : (artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId);
+    let variantId;
+    if (gameId === 'mtg') {
+      variantId = `${baseVariantId}__${slugify(finish)}${artVariant !== 'standard' ? `__${slugify(artVariant)}` : ''}`;
+    } else if (gameId === 'riftbound') {
+      const rbBaseId = artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId;
+      const existingRbBase = this.data.variants[rbBaseId];
+      if (
+        slugify(finish) === 'foil' &&
+        existingRbBase &&
+        slugify(existingRbBase.finish) !== 'foil'
+      ) {
+        variantId = `${rbBaseId}__foil`;
+      } else {
+        variantId = rbBaseId;
+      }
+    } else {
+      variantId = artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId;
+    }
     const existingVar = this.data.variants[variantId] || {};
     const bpIdVal = raw.blueprintId || raw.cardtraderBlueprintId || null;
     const scryfallIdVal = raw.scryfallId || raw.externalIds?.scryfallId || null;
+    const dotggIdVal = raw.dotggId || raw.externalIds?.dotggId || null;
 
     const cmTrend = Number(raw.cmTrend ?? existingVar.priceCache?.cmTrend ?? 0);
     const cmMin = Number(raw.cmMin ?? existingVar.priceCache?.cmMin ?? 0);
@@ -431,6 +447,7 @@ class FourLevelCatalogStore {
         ...(existingVar.externalIds || {}),
         ...(bpIdVal ? { cardtraderBlueprintId: bpIdVal } : {}),
         ...(scryfallIdVal ? { scryfallId: String(scryfallIdVal).trim() } : {}),
+        ...(dotggIdVal ? { dotggId: String(dotggIdVal).trim() } : {}),
         ...(raw.cardTraderUrl ? { cardtraderUrl: raw.cardTraderUrl } : {}),
         ...(raw.ygoprodeckUrl ? { ygoprodeckUrl: raw.ygoprodeckUrl } : {}),
         cardmarketSearchKey: `${setCode}-${collectorNumber}`
