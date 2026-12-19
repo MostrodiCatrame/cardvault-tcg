@@ -161,8 +161,8 @@ const MtgCompartment = {
     binderView: true,
     prices: true,
     advancedSearch: true,
-    metaSynergy: false,
-    deckGapAnalysis: false
+    metaSynergy: true,
+    deckGapAnalysis: true
   },
 
   roiProfile: {
@@ -326,8 +326,8 @@ const RiftboundCompartment = {
     binderView: true,
     prices: false,
     advancedSearch: true,
-    metaSynergy: false,
-    deckGapAnalysis: false
+    metaSynergy: true,
+    deckGapAnalysis: true
   },
   roiProfile: {
     aspectRatio: [63, 88],
