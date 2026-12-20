@@ -31,16 +31,105 @@ function slugify(str) {
     .replace(/^_+|_+$/g, '') || 'unknown';
 }
 
-function normalizeCanonicalFinish(val, gameId = '') {
+const RIFTBOUND_FOIL_ONLY_RARITIES = new Set([
+  'rare',
+  'epic',
+  'alternate art',
+  'overnumbered',
+  'showcase',
+  'signed'
+]);
+
+function isRiftboundFoilOnlyRarity(rarity) {
+  const r = String(rarity || '').trim().toLowerCase().replace(/[_-]+/g, ' ');
+  return RIFTBOUND_FOIL_ONLY_RARITIES.has(r);
+}
+
+function normalizeCanonicalFinish(val, gameId = '', rarity = '') {
+  const g = normalizeCanonicalGameId(gameId);
+  if (g === 'riftbound' && isRiftboundFoilOnlyRarity(rarity)) {
+    return 'Foil';
+  }
   const s = String(val || '').trim().toLowerCase();
   if (!s) return '';
   if (s === 'foil') return 'Foil';
   if (s === 'etched' || s === 'etched foil' || s === 'foil_etched') return 'Etched Foil';
   if (s === 'normal' || s === 'normale') return 'Normale';
   if (s === 'nonfoil' || s === 'non-foil') {
-    return String(gameId || '').trim().toLowerCase() === 'riftbound' ? 'Normale' : 'Non-Foil';
+    return g === 'riftbound' ? 'Normale' : 'Non-Foil';
   }
+  if (g === 'riftbound' && s === 'standard') return 'Normale';
   return String(val).trim();
+}
+
+function normalizeCanonicalLanguage(val, gameId = '') {
+  const raw = String(val || '').trim();
+  const g = normalizeCanonicalGameId(gameId);
+  if (!raw) {
+    return g === 'riftbound' ? 'Inglese (EN)' : 'Italiano (ITA)';
+  }
+  const s = raw.toLowerCase();
+  if (
+    s === 'en' ||
+    s === 'eng' ||
+    s === 'english' ||
+    s === 'inglese' ||
+    s === 'inglese (en)' ||
+    s === 'inglese (eng)'
+  ) {
+    return 'Inglese (EN)';
+  }
+  if (
+    s === 'it' ||
+    s === 'ita' ||
+    s === 'italian' ||
+    s === 'italiano' ||
+    s === 'italiano (ita)' ||
+    s === 'italiano (it)'
+  ) {
+    return 'Italiano (ITA)';
+  }
+  if (s === 'jp' || s === 'ja' || s === 'jpn' || s === 'japanese' || s === 'giapponese' || s === 'giapponese (jp)') {
+    return 'Giapponese (JP)';
+  }
+  if (s === 'fr' || s === 'fra' || s === 'french' || s === 'francese' || s === 'francese (fr)') {
+    return 'Francese (FR)';
+  }
+  if (s === 'de' || s === 'ger' || s === 'deu' || s === 'german' || s === 'tedesco' || s === 'tedesco (de)') {
+    return 'Tedesco (DE)';
+  }
+  if (s === 'es' || s === 'spa' || s === 'spanish' || s === 'spagnolo' || s === 'spagnolo (es)') {
+    return 'Spagnolo (ES)';
+  }
+  if (s === 'pt' || s === 'por' || s === 'portuguese' || s === 'portoghese' || s === 'portoghese (pt)') {
+    return 'Portoghese (PT)';
+  }
+  return raw;
+}
+
+function buildCanonicalVariantId({ gameId, slotId, rarity = 'Rare', edition = '1st Edition', finish = '', artVariant = 'standard' }) {
+  const g = normalizeCanonicalGameId(gameId);
+  const normFinish = normalizeCanonicalFinish(finish, g, rarity)
+    || (g === 'riftbound' ? 'Normale' : inferFinishFromRarity(rarity));
+  const rawArt = String(artVariant || '').trim().toLowerCase();
+  const normArt = (g === 'mtg' || g === 'riftbound')
+    ? (rawArt && rawArt !== 'normal' ? rawArt : 'standard')
+    : (rawArt === 'extended' ? 'extended' : 'standard');
+  const baseVariantId = `${slotId}__${slugify(rarity)}__${slugify(edition)}`;
+  if (g === 'mtg') {
+    return `${baseVariantId}__${slugify(normFinish)}${normArt !== 'standard' ? `__${slugify(normArt)}` : ''}`;
+  }
+  if (g === 'riftbound') {
+    const artSuffix = normArt !== 'standard' ? `__${slugify(normArt)}` : '';
+    const finishSuffix = normFinish !== 'Normale' ? `__${slugify(normFinish)}` : '';
+    return `${baseVariantId}${artSuffix}${finishSuffix}`;
+  }
+  return normArt === 'extended' ? `${baseVariantId}__extended` : baseVariantId;
+}
+
+function buildCanonicalInventoryId(variantId, language, gameId = '') {
+  const canonicalLang = normalizeCanonicalLanguage(language, gameId);
+  return `${variantId}__${slugify(canonicalLang)}`;
 }
 
 function inferFinishFromRarity(rarity) {
@@ -108,27 +197,55 @@ class FourLevelCatalogStore {
     this._lastSaveError = null;
   }
 
+  _pruneProcessedOpIds(nowMs = Date.now()) {
+    if (!Array.isArray(this.data.processedOpIds)) {
+      this.data.processedOpIds = [];
+      return;
+    }
+    const maxAgeMs = 30 * 24 * 60 * 60 * 1000;
+    const seen = new Map();
+    for (const entry of this.data.processedOpIds) {
+      const id = typeof entry === 'string' ? entry.trim() : String(entry?.id || '').trim();
+      if (!id) continue;
+      const ts = typeof entry === 'object' && entry !== null && Number.isFinite(Number(entry.ts))
+        ? Number(entry.ts)
+        : nowMs;
+      if (nowMs - ts > maxAgeMs) continue;
+      seen.delete(id);
+      seen.set(id, { id, ts });
+    }
+    const arr = Array.from(seen.values());
+    if (arr.length > 1000) {
+      arr.splice(0, arr.length - 1000);
+    }
+    this.data.processedOpIds = arr;
+  }
+
   hasProcessedOpId(opId) {
     if (!opId) return false;
     const target = String(opId).trim();
     if (!target) return false;
-    return Array.isArray(this.data.processedOpIds) && this.data.processedOpIds.includes(target);
+    this._pruneProcessedOpIds();
+    return this.data.processedOpIds.some((entry) =>
+      typeof entry === 'string' ? entry === target : entry?.id === target
+    );
   }
 
   recordProcessedOpId(opId) {
     if (!opId) return;
     const target = String(opId).trim();
     if (!target) return;
-    if (!Array.isArray(this.data.processedOpIds)) {
-      this.data.processedOpIds = [];
-    }
-    const idx = this.data.processedOpIds.indexOf(target);
+    const nowMs = Date.now();
+    this._pruneProcessedOpIds(nowMs);
+    const idx = this.data.processedOpIds.findIndex((entry) =>
+      typeof entry === 'string' ? entry === target : entry?.id === target
+    );
     if (idx >= 0) {
       this.data.processedOpIds.splice(idx, 1);
     }
-    this.data.processedOpIds.push(target);
-    if (this.data.processedOpIds.length > 500) {
-      this.data.processedOpIds.splice(0, this.data.processedOpIds.length - 500);
+    this.data.processedOpIds.push({ id: target, ts: nowMs });
+    if (this.data.processedOpIds.length > 1000) {
+      this.data.processedOpIds.splice(0, this.data.processedOpIds.length - 1000);
     }
     this._dirty.meta = true;
   }
@@ -157,25 +274,74 @@ class FourLevelCatalogStore {
   async syncFromLegacyPortfolio(legacyPortfolio, sourceMtimeMs = 0) {
     const legacyCards = Array.isArray(legacyPortfolio?.cards) ? legacyPortfolio.cards : [];
     const existingInventory = this.data.inventory || {};
+    const storeWasLoadedFromDb = this.loaded && Object.keys(existingInventory).length > 0;
+    const storeLegacyIsoMs = this.data.legacyLastUpdatedIso ? Date.parse(this.data.legacyLastUpdatedIso) : 0;
+    const legacyIsoMs = legacyPortfolio?.lastUpdatedIso ? Date.parse(legacyPortfolio.lastUpdatedIso) : 0;
+
+    if (
+      storeWasLoadedFromDb &&
+      Number.isFinite(storeLegacyIsoMs) &&
+      storeLegacyIsoMs > 0 &&
+      Number.isFinite(legacyIsoMs) &&
+      legacyIsoMs > 0 &&
+      legacyIsoMs <= storeLegacyIsoMs
+    ) {
+      return;
+    }
+
     const nextInventory = {};
     const touchedSets = new Set(Object.keys(this.data.sets || {}));
 
     for (const c of legacyCards) {
-      const directVariant = c.variantId && this.data.variants[c.variantId] ? this.data.variants[c.variantId] : null;
+      const cGame = normalizeCanonicalGameId(c.game || c.gameId || 'yugioh');
+      const existingVar = c.variantId && this.data.variants[c.variantId] ? this.data.variants[c.variantId] : null;
+      let directVariant = existingVar;
+      if (existingVar && cGame === 'riftbound') {
+        const expectedId = buildCanonicalVariantId({
+          gameId: cGame,
+          slotId: existingVar.slotId,
+          rarity: c.rarity || existingVar.rarity || 'Common',
+          edition: c.edition || existingVar.edition || 'Standard',
+          finish: c.finish || existingVar.finish || 'Normale',
+          artVariant: c.artVariant || existingVar.artVariant || 'standard'
+        });
+        if (existingVar.variantId !== expectedId) {
+          directVariant = null;
+        }
+      }
       const variant = directVariant || this.upsertCatalogChain({
         ...c,
-        game: normalizeCanonicalGameId(c.game || c.gameId || 'yugioh'),
+        game: cGame,
         expansionCode: c.expansionCode || undefined,
         collectorNumber: c.collectorNumber || undefined
       }).variant;
-      const lang = c.language || 'Italiano (ITA)';
-      const invId = `${variant.variantId}__${slugify(lang)}`;
+      const lang = normalizeCanonicalLanguage(c.language, variant.gameId);
+      const invId = buildCanonicalInventoryId(variant.variantId, lang, variant.gameId);
       const qty = Math.max(0, Number(c.quantity) || 1);
       if (qty <= 0) continue;
 
       const prev = existingInventory[invId];
+      const prevIsoMs = prev?.updatedAt ? Date.parse(prev.updatedAt) : 0;
+      const cardIsoMs = c.updatedAt ? Date.parse(c.updatedAt) : 0;
+
+      // Se lo store è già stato caricato da Turso, non ricreare righe già eliminate a meno che il record legacy non sia strettamente più nuovo
+      if (storeWasLoadedFromDb && !prev) {
+        const cardStrictlyNewer = Number.isFinite(cardIsoMs) && cardIsoMs > 0 && (!Number.isFinite(storeLegacyIsoMs) || cardIsoMs > storeLegacyIsoMs);
+        if (!cardStrictlyNewer) {
+          continue;
+        }
+      }
+
+      // Se esiste già in inventario ed è più recente del dato legacy, mantieni la quantità dello store a 4 livelli
+      if (prev && Number.isFinite(prevIsoMs) && prevIsoMs > 0 && (!Number.isFinite(cardIsoMs) || prevIsoMs >= cardIsoMs)) {
+        nextInventory[invId] = prev;
+        touchedSets.add(variant.setId);
+        continue;
+      }
+
       if (nextInventory[invId]) {
-        nextInventory[invId].quantity += qty;
+        // Mai import additivo (+deltaQty) su inventoryId già presenti
+        nextInventory[invId].quantity = Math.max(nextInventory[invId].quantity, qty);
       } else {
         nextInventory[invId] = {
           inventoryId: invId,
@@ -197,7 +363,6 @@ class FourLevelCatalogStore {
       touchedSets.add(variant.setId);
     }
 
-    const legacyIsoMs = legacyPortfolio?.lastUpdatedIso ? Date.parse(legacyPortfolio.lastUpdatedIso) : 0;
     for (const oldInvId of Object.keys(existingInventory)) {
       if (!nextInventory[oldInvId]) {
         const oldInv = existingInventory[oldInvId];
@@ -205,9 +370,10 @@ class FourLevelCatalogStore {
         const oldIsoMs = oldInv?.updatedAt ? Date.parse(oldInv.updatedAt) : 0;
         const isNewerThanLegacy =
           hasValidVariant &&
-          Number.isFinite(oldIsoMs) &&
-          oldIsoMs > 0 &&
-          (!Number.isFinite(legacyIsoMs) || legacyIsoMs <= 0 || oldIsoMs > legacyIsoMs);
+          (storeWasLoadedFromDb ||
+            (Number.isFinite(oldIsoMs) &&
+              oldIsoMs > 0 &&
+              (!Number.isFinite(legacyIsoMs) || legacyIsoMs <= 0 || oldIsoMs > legacyIsoMs)));
 
         if (isNewerThanLegacy) {
           nextInventory[oldInvId] = oldInv;
@@ -235,6 +401,7 @@ class FourLevelCatalogStore {
   }
 
   async ensureLoaded(legacyPortfolioGetter) {
+    let loadedFromDb = false;
     if (!this.loaded) {
       this.loaded = true;
       try {
@@ -248,6 +415,8 @@ class FourLevelCatalogStore {
             processedOpIds: [],
             ...fromDb
           };
+          this._pruneProcessedOpIds();
+          loadedFromDb = true;
         } else if (legacyPortfolioGetter) {
           const legacy = legacyPortfolioGetter();
           await this.syncFromLegacyPortfolio(legacy);
@@ -258,14 +427,21 @@ class FourLevelCatalogStore {
       }
     }
 
-    // Riallinea lo store a 4 livelli se il portfolio in memoria ha un timestamp più recente
+    // Riallinea lo store a 4 livelli SOLO se il portfolio legacy ha un timestamp strettamente più recente
     if (legacyPortfolioGetter) {
       const legacy = legacyPortfolioGetter();
       const legacyIso = String(legacy?.lastUpdatedIso || '');
-      const legacyStr = String(legacy?.lastUpdated || '');
-      const isoChanged = legacyIso && legacyIso !== this.data.legacyLastUpdatedIso;
-      const strChanged = !legacyIso && legacyStr && legacyStr !== this.data.legacyLastUpdated;
-      if (isoChanged || strChanged) {
+      const storeIso = String(this.data.legacyLastUpdatedIso || '');
+      const legacyIsoMs = legacyIso ? Date.parse(legacyIso) : 0;
+      const storeIsoMs = storeIso ? Date.parse(storeIso) : 0;
+      const hasInventory = Object.keys(this.data.inventory || {}).length > 0;
+
+      const strictlyNewerIso =
+        Number.isFinite(legacyIsoMs) &&
+        legacyIsoMs > 0 &&
+        (!Number.isFinite(storeIsoMs) || storeIsoMs <= 0 ? !loadedFromDb && !hasInventory : legacyIsoMs > storeIsoMs);
+
+      if (strictlyNewerIso) {
         await this.syncFromLegacyPortfolio(legacy);
       }
     }
@@ -407,30 +583,20 @@ class FourLevelCatalogStore {
     // 3. CardVariant (with Marketplace Reconciliation Table & TTL Price Cache)
     const rarity = raw.rarity || 'Rare';
     const edition = raw.edition || '1st Edition';
-    const finish = normalizeCanonicalFinish(raw.finish, gameId) || inferFinishFromRarity(rarity);
+    const finish = normalizeCanonicalFinish(raw.finish, gameId, rarity)
+      || (gameId === 'riftbound' ? 'Normale' : inferFinishFromRarity(rarity));
     const rawArt = String(raw.artVariant || '').trim().toLowerCase();
     const artVariant = (gameId === 'mtg' || gameId === 'riftbound')
       ? (rawArt && rawArt !== 'normal' ? rawArt : 'standard')
       : (rawArt === 'extended' ? 'extended' : 'standard');
-    const baseVariantId = `${slotId}__${slugify(rarity)}__${slugify(edition)}`;
-    let variantId;
-    if (gameId === 'mtg') {
-      variantId = `${baseVariantId}__${slugify(finish)}${artVariant !== 'standard' ? `__${slugify(artVariant)}` : ''}`;
-    } else if (gameId === 'riftbound') {
-      const rbBaseId = artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId;
-      const existingRbBase = this.data.variants[rbBaseId];
-      if (
-        slugify(finish) === 'foil' &&
-        existingRbBase &&
-        slugify(existingRbBase.finish) !== 'foil'
-      ) {
-        variantId = `${rbBaseId}__foil`;
-      } else {
-        variantId = rbBaseId;
-      }
-    } else {
-      variantId = artVariant === 'extended' ? `${baseVariantId}__extended` : baseVariantId;
-    }
+    const variantId = buildCanonicalVariantId({
+      gameId,
+      slotId,
+      rarity,
+      edition,
+      finish,
+      artVariant
+    });
     const existingVar = this.data.variants[variantId] || {};
     const bpIdVal = raw.blueprintId || raw.cardtraderBlueprintId || null;
     const scryfallIdVal = raw.scryfallId || raw.externalIds?.scryfallId || null;
@@ -515,7 +681,8 @@ class FourLevelCatalogStore {
     const setBefore = this.recomputeSetProgress(variant.setId);
     const prevPct = setBefore ? setBefore.fullSet.pct : 0;
 
-    const invId = `${variantId}__${slugify(language)}`;
+    const canonicalLang = normalizeCanonicalLanguage(language, variant.gameId);
+    const invId = buildCanonicalInventoryId(variantId, canonicalLang, variant.gameId);
     const existing = this.data.inventory[invId];
     const prevSlotOwned = this.isSlotOwned(variant.slotId);
 
@@ -542,7 +709,7 @@ class FourLevelCatalogStore {
         slotId: variant.slotId,
         conceptId: variant.conceptId,
         variantId,
-        language,
+        language: canonicalLang,
         quantity: nextQty,
         roiSignature: mergedRoi,
         updatedAt: new Date().toISOString()
@@ -610,10 +777,15 @@ class FourLevelCatalogStore {
 
     if (variantId) {
       if (language) {
-        const directKey = `${variantId}__${slugify(language)}`;
+        const canonicalLang = normalizeCanonicalLanguage(language, gameId);
+        const directKey = buildCanonicalInventoryId(variantId, canonicalLang, gameId);
         if (this.data.inventory[directKey]) return this.data.inventory[directKey];
+        const rawKey = `${variantId}__${slugify(language)}`;
+        if (this.data.inventory[rawKey]) return this.data.inventory[rawKey];
         const byVarLang = items.find(
-          (inv) => inv.variantId === variantId && norm(inv.language) === norm(language)
+          (inv) =>
+            inv.variantId === variantId &&
+            (norm(inv.language) === norm(language) || norm(normalizeCanonicalLanguage(inv.language, inv.gameId || gameId)) === norm(canonicalLang))
         );
         if (byVarLang) return byVarLang;
       }
@@ -717,7 +889,10 @@ class FourLevelCatalogStore {
   updateInventoryLanguage(existingInv, { language, code = null } = {}) {
     if (!existingInv || !language) return null;
     const oldInvId = existingInv.inventoryId;
-    const newInvId = existingInv.variantId ? `${existingInv.variantId}__${slugify(language)}` : oldInvId;
+    const canonicalLang = normalizeCanonicalLanguage(language, existingInv.gameId);
+    const newInvId = existingInv.variantId
+      ? buildCanonicalInventoryId(existingInv.variantId, canonicalLang, existingInv.gameId)
+      : oldInvId;
     const nextCode = code || existingInv.code;
     const nextSetCode = code || existingInv.setCode;
 
@@ -730,7 +905,7 @@ class FourLevelCatalogStore {
     const updated = {
       ...existingInv,
       inventoryId: newInvId,
-      language,
+      language: canonicalLang,
       ...(nextCode ? { code: nextCode } : {}),
       ...(nextSetCode ? { setCode: nextSetCode } : {}),
       updatedAt: new Date().toISOString()
@@ -741,6 +916,15 @@ class FourLevelCatalogStore {
     this._dirty.deletedInventory.delete(newInvId);
     this.save();
     return updated;
+  }
+
+  /**
+   * Imposta la quantità esatta di una voce in UserInventory (0 = elimina la riga).
+   */
+  setDirectInventoryQuantity(existingInv, nextQuantity) {
+    const nextQty = Math.max(0, Math.floor(Number(nextQuantity) || 0));
+    const currentQty = Math.max(0, Number(existingInv?.quantity) || 0);
+    return this.adjustDirectInventory(existingInv, { deltaQty: nextQty - currentQty });
   }
 
   /**
@@ -809,7 +993,8 @@ class FourLevelCatalogStore {
   importLegacyPortfolioCards(legacyCards) {
     for (const c of legacyCards || []) {
       const { variant } = this.upsertCatalogChain(c);
-      const invId = `${variant.variantId}__${slugify(c.language || 'Italiano (ITA)')}`;
+      const canonicalLang = normalizeCanonicalLanguage(c.language, variant.gameId);
+      const invId = buildCanonicalInventoryId(variant.variantId, canonicalLang, variant.gameId);
       if (!this.data.inventory[invId]) {
         this.data.inventory[invId] = {
           inventoryId: invId,
@@ -818,7 +1003,7 @@ class FourLevelCatalogStore {
           slotId: variant.slotId,
           conceptId: variant.conceptId,
           variantId: variant.variantId,
-          language: c.language || 'Italiano (ITA)',
+          language: canonicalLang,
           quantity: Number(c.quantity) || 1,
           roiSignature: null,
           updatedAt: c.updatedAt || new Date().toISOString()
@@ -1385,5 +1570,9 @@ module.exports = {
   FourLevelCatalogStore,
   inferFinishFromRarity,
   normalizeCanonicalFinish,
-  normalizeCanonicalGameId
+  normalizeCanonicalGameId,
+  normalizeCanonicalLanguage,
+  isRiftboundFoilOnlyRarity,
+  buildCanonicalVariantId,
+  buildCanonicalInventoryId
 };

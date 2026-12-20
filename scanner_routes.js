@@ -41,7 +41,16 @@ const {
   extractScryfallMechanics
 } = require('./tcg_architecture/mtg_scryfall_service');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
-const { FourLevelCatalogStore, inferFinishFromRarity, normalizeCanonicalFinish, normalizeCanonicalGameId } = require('./tcg_architecture/four_level_store');
+const {
+  FourLevelCatalogStore,
+  inferFinishFromRarity,
+  normalizeCanonicalFinish,
+  normalizeCanonicalGameId,
+  normalizeCanonicalLanguage,
+  isRiftboundFoilOnlyRarity,
+  buildCanonicalVariantId,
+  buildCanonicalInventoryId
+} = require('./tcg_architecture/four_level_store');
 const {
   computeStatisticalSynergies,
   computeSynergiesWithFallback,
@@ -612,27 +621,78 @@ function sendJson(res, statusCode, payload) {
   res.end(serialized);
 }
 
-function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty) {
+function applyVariantDeltaToCards(cards, enrichedVariant, language, deltaQty, { setExactQty = null } = {}) {
+  const targetGame = normalizeCanonicalGameId(enrichedVariant.gameId || 'yugioh');
+  const targetVariantId = String(enrichedVariant.variantId || '').trim();
   const targetCode = String(enrichedVariant.printedCode || enrichedVariant.code || '').toUpperCase().trim();
   const targetExpansion = String(enrichedVariant.expansion || '').toLowerCase().trim();
-  const targetLang = String(language || 'Italiano (ITA)').trim();
+  const targetLang = normalizeCanonicalLanguage(language, targetGame);
+  const targetLangNorm = targetLang.toLowerCase();
   const targetFinish = String(enrichedVariant.finish || '').toLowerCase().trim();
   const targetRarity = String(enrichedVariant.rarity || '').toLowerCase().trim();
   const targetArtVariant = String(enrichedVariant.artVariant || 'standard').toLowerCase().trim();
+  const isShrinkOrSet = deltaQty < 0 || (setExactQty !== null && setExactQty !== undefined);
 
-  const matchIdx = cards.findIndex((c) => {
-    const codeMatch = String(c.code || '').toUpperCase().trim() === targetCode;
-    const langMatch = String(c.language || '').trim() === targetLang;
-    if (!codeMatch || !langMatch) return false;
-    const expMatch = !targetExpansion || !c.expansion || String(c.expansion).toLowerCase().trim() === targetExpansion;
-    if (!expMatch) return false;
-    const cArt = String(c.artVariant || 'standard').toLowerCase().trim();
-    if (cArt !== targetArtVariant) return false;
-    if (targetFinish && c.finish) {
-      return String(c.finish).toLowerCase().trim() === targetFinish;
+  let matchIdx = -1;
+  if (targetVariantId) {
+    matchIdx = cards.findIndex((c) => {
+      if (String(c.variantId || '').trim() !== targetVariantId) return false;
+      const cLang = normalizeCanonicalLanguage(c.language, targetGame).toLowerCase();
+      return cLang === targetLangNorm;
+    });
+    if (matchIdx < 0 && isShrinkOrSet) {
+      matchIdx = cards.findIndex((c) => String(c.variantId || '').trim() === targetVariantId);
     }
-    return String(c.rarity || '').toLowerCase().trim() === targetRarity;
-  });
+  }
+
+  if (matchIdx < 0) {
+    matchIdx = cards.findIndex((c) => {
+      const cCode = String(c.code || (c.expansionCode && c.collectorNumber ? `${c.expansionCode}-${c.collectorNumber}` : '')).toUpperCase().trim();
+      const codeMatch = Boolean(targetCode && cCode === targetCode);
+      const cLang = normalizeCanonicalLanguage(c.language, targetGame).toLowerCase();
+      const langMatch = cLang === targetLangNorm;
+      if (!codeMatch || !langMatch) return false;
+      const expMatch = !targetExpansion || !c.expansion || String(c.expansion).toLowerCase().trim() === targetExpansion;
+      if (!expMatch) return false;
+      const cArt = String(c.artVariant || 'standard').toLowerCase().trim();
+      if (cArt !== targetArtVariant) return false;
+      if (targetFinish && c.finish) {
+        return String(c.finish).toLowerCase().trim() === targetFinish;
+      }
+      return String(c.rarity || '').toLowerCase().trim() === targetRarity;
+    });
+  }
+
+  if (matchIdx < 0 && isShrinkOrSet && targetCode) {
+    matchIdx = cards.findIndex((c) => {
+      const cCode = String(c.code || (c.expansionCode && c.collectorNumber ? `${c.expansionCode}-${c.collectorNumber}` : '')).toUpperCase().trim();
+      const cLang = normalizeCanonicalLanguage(c.language, targetGame).toLowerCase();
+      const cArt = String(c.artVariant || 'standard').toLowerCase().trim();
+      return cCode === targetCode && cLang === targetLangNorm && cArt === targetArtVariant;
+    });
+  }
+
+  if (setExactQty !== null && setExactQty !== undefined) {
+    const exact = Math.max(0, Math.floor(Number(setExactQty) || 0));
+    if (exact === 0) {
+      if (matchIdx >= 0) {
+        cards.splice(matchIdx, 1);
+        return true;
+      }
+      return false;
+    }
+    if (matchIdx >= 0) {
+      cards[matchIdx] = {
+        ...cards[matchIdx],
+        quantity: exact,
+        ...(targetVariantId ? { variantId: targetVariantId } : {}),
+        language: targetLang,
+        updatedAt: new Date().toISOString()
+      };
+      return true;
+    }
+    deltaQty = exact;
+  }
 
   if (deltaQty > 0) {
     if (matchIdx >= 0) {
@@ -740,8 +800,9 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
     let hasShrink = false;
     for (const entry of entries || []) {
       const delta = Number(entry?.deltaQty) || 0;
-      if (delta < 0) hasShrink = true;
-      if (applyVariantDeltaToCards(cards, entry.enrichedVariant, entry.language, delta)) {
+      const hasExact = entry?.setExactQty !== null && entry?.setExactQty !== undefined;
+      if (delta < 0 || hasExact) hasShrink = true;
+      if (applyVariantDeltaToCards(cards, entry.enrichedVariant, entry.language, delta, { setExactQty: entry?.setExactQty ?? null })) {
         changed = true;
       }
     }
@@ -757,6 +818,7 @@ async function syncVariantsBatchToLegacyStores(ctx, entries) {
     const tursoSynced = saved?.tursoSynced !== false;
     if (tursoSynced && sharedCatalogStore) {
       await sharedCatalogStore.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+      await sharedCatalogStore.flushSave();
     }
     return {
       tursoSynced,
@@ -1196,12 +1258,31 @@ async function handleScannerRequest(req, res, ctx) {
           .toLowerCase()
           .trim()
           .replace(/^0+(?=\d)/, '');
+        const canonicalLang = normalizeCanonicalLanguage(inv.language, canonicalGame);
+        const canonicalFinish = canonicalGame === 'riftbound'
+          ? (normalizeCanonicalFinish(variant.finish, 'riftbound', variant.rarity) || 'Normale')
+          : (normalizeCanonicalFinish(variant.finish, canonicalGame, variant.rarity) || String(variant.finish || '').trim());
         const canonicalRarityOrFinish =
           canonicalGame === 'yugioh'
             ? fallbackCanonicalizeYgoRarity(variant.rarity || '') || String(variant.rarity || '').toLowerCase().trim()
-            : String(variant.finish || variant.rarity || '').toLowerCase().trim();
+            : canonicalGame === 'riftbound'
+              ? canonicalFinish.toLowerCase()
+              : String(variant.finish || variant.rarity || '').toLowerCase().trim();
         const artVar = String(variant.artVariant || 'standard').toLowerCase().trim() || 'standard';
-        const normLang = String(inv.language || 'Italiano (ITA)').toLowerCase().trim();
+        const normLang = canonicalLang.toLowerCase();
+        const expectedVarId = canonicalGame === 'riftbound' && variant.slotId
+          ? buildCanonicalVariantId({
+              gameId: 'riftbound',
+              slotId: variant.slotId,
+              rarity: variant.rarity || 'Common',
+              edition: variant.edition || 'Standard',
+              finish: canonicalFinish,
+              artVariant: artVar
+            })
+          : inv.variantId;
+        const expectedInvId = canonicalGame === 'riftbound' && expectedVarId
+          ? buildCanonicalInventoryId(expectedVarId, canonicalLang, 'riftbound')
+          : inv.inventoryId;
 
         const key = [
           canonicalGame,
@@ -1214,11 +1295,22 @@ async function handleScannerRequest(req, res, ctx) {
         ].join('|');
 
         if (!groupsMap.has(key)) groupsMap.set(key, []);
-        groupsMap.get(key).push({ inv, variant, slot, canonicalGame });
+        groupsMap.get(key).push({
+          inv,
+          variant,
+          slot,
+          canonicalGame,
+          canonicalLang,
+          canonicalFinish,
+          expectedVarId,
+          expectedInvId
+        });
       }
 
-      const scoreRecord = ({ inv, slot, canonicalGame }) => {
+      const scoreRecord = ({ inv, slot, canonicalGame, expectedInvId, expectedVarId }) => {
         let score = 0;
+        if (expectedInvId && inv.inventoryId === expectedInvId) score += 2000;
+        if (expectedVarId && inv.variantId === expectedVarId) score += 500;
         if (String(inv.gameId || '').toLowerCase() === canonicalGame) score += 1000;
         if (slot.setCode && String(slot.setCode).toUpperCase() !== 'MISC') score += 500;
         if (slot.collectorNumber && String(slot.collectorNumber) !== '001') score += 200;
@@ -1229,13 +1321,13 @@ async function handleScannerRequest(req, res, ctx) {
 
       const groups = [];
       let removedCount = 0;
+      let migratedCount = 0;
       const droppedVariantIds = new Set();
       const droppedLegacyCodes = new Set();
       const touchedSets = new Set();
+      const migratedCanonicalMap = new Map();
 
       for (const [key, records] of groupsMap.entries()) {
-        if (records.length <= 1) continue;
-
         const sorted = records.slice().sort((a, b) => {
           const sa = scoreRecord(a);
           const sb = scoreRecord(b);
@@ -1245,6 +1337,16 @@ async function handleScannerRequest(req, res, ctx) {
 
         const keeperEntry = sorted[0];
         const dropEntries = sorted.slice(1);
+        const needsRiftboundCanonicalMigration = Boolean(
+          keeperEntry.canonicalGame === 'riftbound' &&
+          keeperEntry.expectedInvId &&
+          (keeperEntry.inv.inventoryId !== keeperEntry.expectedInvId ||
+            keeperEntry.inv.variantId !== keeperEntry.expectedVarId ||
+            keeperEntry.variant.finish !== keeperEntry.canonicalFinish)
+        );
+
+        if (records.length <= 1 && !needsRiftboundCanonicalMigration) continue;
+
         const mergedQty = Math.max(...records.map((r) => Number(r.inv.quantity) || 0));
 
         const manualEntry = records.find((r) => r.inv.priceSource === 'manual' && r.inv.price !== undefined && r.inv.price !== null);
@@ -1264,38 +1366,92 @@ async function handleScannerRequest(req, res, ctx) {
           priceSource: entry.inv.priceSource || null
         });
 
-        groups.push({
-          key,
-          keep: {
-            ...formatSummary(keeperEntry),
-            qty: mergedQty,
-            price: finalPrice,
-            priceSource: finalPriceSource
-          },
-          drop: dropEntries.map(formatSummary)
-        });
-
-        removedCount += dropEntries.length;
+        if (records.length > 1) {
+          groups.push({
+            key,
+            keep: {
+              ...formatSummary(keeperEntry),
+              inventoryId: keeperEntry.expectedInvId || keeperEntry.inv.inventoryId,
+              variantId: keeperEntry.expectedVarId || keeperEntry.inv.variantId,
+              qty: mergedQty,
+              price: finalPrice,
+              priceSource: finalPriceSource
+            },
+            drop: dropEntries.map(formatSummary)
+          });
+          removedCount += dropEntries.length;
+        }
 
         if (apply) {
-          keeperEntry.inv.gameId = keeperEntry.canonicalGame;
-          keeperEntry.inv.quantity = mergedQty;
-          if (finalPrice !== null && finalPrice !== undefined) keeperEntry.inv.price = finalPrice;
-          if (finalPriceSource) keeperEntry.inv.priceSource = finalPriceSource;
-          if (roiEntry && !keeperEntry.inv.roiSignature) {
-            keeperEntry.inv.roiSignature = roiEntry.inv.roiSignature;
+          const oldKeeperInvId = keeperEntry.inv.inventoryId;
+          const oldKeeperVarId = keeperEntry.inv.variantId;
+          const targetVarId = keeperEntry.expectedVarId || oldKeeperVarId;
+          const targetInvId = keeperEntry.expectedInvId || oldKeeperInvId;
+
+          if (targetVarId && targetVarId !== oldKeeperVarId) {
+            const baseVar = store.data.variants[oldKeeperVarId] || keeperEntry.variant || {};
+            if (!store.data.variants[targetVarId]) {
+              store.data.variants[targetVarId] = {
+                ...baseVar,
+                variantId: targetVarId,
+                finish: keeperEntry.canonicalFinish || baseVar.finish
+              };
+            } else if (keeperEntry.canonicalFinish && store.data.variants[targetVarId].finish !== keeperEntry.canonicalFinish) {
+              store.data.variants[targetVarId].finish = keeperEntry.canonicalFinish;
+            }
+            store._dirty.variants.add(targetVarId);
+            droppedVariantIds.add(oldKeeperVarId);
+          } else if (keeperEntry.canonicalFinish && store.data.variants[targetVarId] && store.data.variants[targetVarId].finish !== keeperEntry.canonicalFinish) {
+            store.data.variants[targetVarId].finish = keeperEntry.canonicalFinish;
+            store._dirty.variants.add(targetVarId);
           }
-          keeperEntry.inv.updatedAt = new Date().toISOString();
-          store._dirty.inventory.add(keeperEntry.inv.inventoryId);
-          store._dirty.deletedInventory.delete(keeperEntry.inv.inventoryId);
-          if (keeperEntry.inv.setId) touchedSets.add(keeperEntry.inv.setId);
+
+          const updatedKeeper = {
+            ...keeperEntry.inv,
+            inventoryId: targetInvId,
+            variantId: targetVarId,
+            gameId: keeperEntry.canonicalGame,
+            language: keeperEntry.canonicalLang || keeperEntry.inv.language,
+            quantity: mergedQty,
+            ...(finalPrice !== null && finalPrice !== undefined ? { price: finalPrice } : {}),
+            ...(finalPriceSource ? { priceSource: finalPriceSource } : {}),
+            ...(roiEntry && !keeperEntry.inv.roiSignature ? { roiSignature: roiEntry.inv.roiSignature } : {}),
+            updatedAt: new Date().toISOString()
+          };
+
+          if (targetInvId !== oldKeeperInvId) {
+            delete store.data.inventory[oldKeeperInvId];
+            store._dirty.deletedInventory.add(oldKeeperInvId);
+            store._dirty.inventory.delete(oldKeeperInvId);
+            migratedCount += 1;
+          } else if (needsRiftboundCanonicalMigration) {
+            migratedCount += 1;
+          }
+
+          store.data.inventory[targetInvId] = updatedKeeper;
+          store._dirty.inventory.add(targetInvId);
+          store._dirty.deletedInventory.delete(targetInvId);
+          if (updatedKeeper.setId) touchedSets.add(updatedKeeper.setId);
+
+          migratedCanonicalMap.set(oldKeeperVarId, {
+            variantId: targetVarId,
+            finish: keeperEntry.canonicalFinish,
+            language: updatedKeeper.language,
+            quantity: mergedQty
+          });
+          migratedCanonicalMap.set(targetVarId, {
+            variantId: targetVarId,
+            finish: keeperEntry.canonicalFinish,
+            language: updatedKeeper.language,
+            quantity: mergedQty
+          });
 
           for (const d of dropEntries) {
             delete store.data.inventory[d.inv.inventoryId];
             store._dirty.deletedInventory.add(d.inv.inventoryId);
             store._dirty.inventory.delete(d.inv.inventoryId);
             if (d.inv.setId) touchedSets.add(d.inv.setId);
-            if (d.inv.variantId && d.inv.variantId !== keeperEntry.inv.variantId) {
+            if (d.inv.variantId && d.inv.variantId !== targetVarId) {
               droppedVariantIds.add(d.inv.variantId);
             }
             if (d.variant.printedCode) {
@@ -1305,7 +1461,7 @@ async function handleScannerRequest(req, res, ctx) {
         }
       }
 
-      if (apply && removedCount > 0) {
+      if (apply && (removedCount > 0 || migratedCount > 0)) {
         const referencedVariants = new Set(
           Object.values(store.data.inventory || {}).map((inv) => inv.variantId).filter(Boolean)
         );
@@ -1336,23 +1492,37 @@ async function handleScannerRequest(req, res, ctx) {
               keptLegacy.push(c);
               continue;
             }
-            if (c.variantId && dropVarSet.has(c.variantId)) {
+            const migratedInfo = c.variantId ? migratedCanonicalMap.get(c.variantId) : null;
+            if (c.variantId && dropVarSet.has(c.variantId) && !migratedInfo) {
               continue;
             }
+            const effFinish = migratedInfo?.finish
+              || (cGame === 'riftbound'
+                ? (normalizeCanonicalFinish(c.finish, 'riftbound', c.rarity) || 'Normale')
+                : String(c.finish || c.rarity || '').trim());
+            const effLang = migratedInfo?.language || normalizeCanonicalLanguage(c.language, cGame);
+            const effVarId = migratedInfo?.variantId || c.variantId;
             const lKey = [
               cGame,
               String(c.englishName || c.name || '').toLowerCase().trim(),
               String(c.expansionCode || c.code || '').toLowerCase().trim(),
               String(c.collectorNumber || '').toLowerCase().trim().replace(/^0+(?=\d)/, ''),
-              String(c.finish || c.rarity || '').toLowerCase().trim(),
+              String(effFinish || c.rarity || '').toLowerCase().trim(),
               String(c.artVariant || 'standard').toLowerCase().trim(),
-              String(c.language || 'Italiano (ITA)').toLowerCase().trim()
+              effLang.toLowerCase()
             ].join('|');
             if (seenLegacyKeys.has(lKey)) {
               continue;
             }
             seenLegacyKeys.add(lKey);
-            keptLegacy.push({ ...c, game: cGame });
+            keptLegacy.push({
+              ...c,
+              game: cGame,
+              ...(effVarId ? { variantId: effVarId } : {}),
+              ...(effFinish ? { finish: effFinish } : {}),
+              language: effLang,
+              ...(migratedInfo ? { quantity: migratedInfo.quantity } : {})
+            });
           }
 
           const saved = await ctx.saveAllStores(keptLegacy, wants, new Date().toLocaleString('it-IT'), {
@@ -1373,8 +1543,138 @@ async function handleScannerRequest(req, res, ctx) {
         apply,
         totalGroupsWithDuplicates: groups.length,
         removedCount,
+        migratedCount,
         groups
       });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  // Endpoint rapido per impostare esattamente la quantità di una voce (0 = elimina riga) con flush immediato + sync legacy
+  if (urlPath === '/api/arch/inventory/set-quantity' && req.method === 'PATCH') {
+    if (!checkWriteAuth()) {
+      sendJson(res, 401, {
+        success: false,
+        error: 'Sessione 2FA richiesta per modificare le quantità.'
+      });
+      return true;
+    }
+    try {
+      const payload = await readJsonBody(req);
+      const { gameId = 'yugioh', inventoryId = null, id = null, key = null, variantId = null, language = null, quantity } = payload || {};
+      const parsedQty = Number(quantity);
+      if (!Number.isFinite(parsedQty) || parsedQty < 0) {
+        sendJson(res, 400, { success: false, error: 'Quantità non valida (richiesto numero >= 0).' });
+        return true;
+      }
+      if (!inventoryId && !id && !key && !variantId) {
+        sendJson(res, 400, { success: false, error: 'inventoryId o variantId obbligatorio.' });
+        return true;
+      }
+
+      const nextQty = Math.max(0, Math.floor(parsedQty));
+      const canonicalGameId = normalizeCanonicalGameId(gameId);
+      const existingInv = store.findInventoryItem({
+        inventoryId,
+        id,
+        key,
+        variantId,
+        language,
+        gameId: canonicalGameId
+      });
+
+      if (existingInv) {
+        const oldQty = Number(existingInv.quantity) || 0;
+        const deltaQty = nextQty - oldQty;
+        const commitRes = store.setDirectInventoryQuantity(existingInv, nextQty);
+        const storeFlush = await store.flushSave();
+        const storeOk = storeFlush?.ok !== false;
+
+        const concept = store.data.concepts[existingInv.conceptId] || {};
+        const slot = store.data.expansionSlots[existingInv.slotId] || {};
+        const catVariant = store.data.variants[existingInv.variantId] || {};
+        const legacySync = await syncVariantsBatchToLegacyStores(ctx, [
+          {
+            enrichedVariant: {
+              ...catVariant,
+              gameId: normalizeCanonicalGameId(existingInv.gameId || catVariant.gameId || canonicalGameId),
+              printedCode: catVariant.printedCode || existingInv.code || '',
+              expansionCode: slot.setCode || '',
+              collectorNumber: slot.collectorNumber || '',
+              passcode: concept.passcode || '',
+              rarity: catVariant.rarity || existingInv.rarity || 'Common',
+              finish: catVariant.finish || existingInv.finish || 'Standard',
+              edition: catVariant.edition || existingInv.edition || 'Standard',
+              name: concept.localizedNames?.it || concept.canonicalName || existingInv.name || '',
+              englishName: concept.canonicalName || existingInv.englishName || '',
+              expansion: slot.setName || existingInv.expansion || '',
+              imageUrl: concept.imageUrl || existingInv.imageUrl || '',
+              imageUrlLarge: concept.imageUrlLarge || existingInv.imageUrlLarge || ''
+            },
+            language: existingInv.language || language,
+            deltaQty,
+            setExactQty: nextQty
+          }
+        ]);
+
+        if (existingInv.gameId) {
+          metaDeckRepository.invalidateRankingCache(existingInv.gameId);
+        }
+
+        sendJson(res, 200, {
+          success: true,
+          tursoSynced: Boolean(storeOk && legacySync.tursoSynced),
+          ...(legacySync.tursoError ? { tursoError: legacySync.tursoError } : {}),
+          quantity: nextQty,
+          deleted: nextQty === 0,
+          ...commitRes
+        });
+        return true;
+      }
+
+      // Fallback su legacy cards se non presente in store.data.inventory
+      if (ctx.getStoredPortfolio && ctx.saveAllStores) {
+        const current = ctx.getStoredPortfolio();
+        const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
+        const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
+        const targetId = inventoryId || id || key;
+        const matchIdx = cards.findIndex((c) =>
+          (targetId && (String(c.id) === String(targetId) || c.inventoryId === targetId || c.key === targetId)) ||
+          (variantId && c.variantId === variantId)
+        );
+        if (matchIdx >= 0) {
+          if (nextQty === 0) {
+            cards.splice(matchIdx, 1);
+          } else {
+            cards[matchIdx] = {
+              ...cards[matchIdx],
+              quantity: nextQty,
+              updatedAt: new Date().toISOString()
+            };
+          }
+          const saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'), {
+            forceReplace: true,
+            allowShrink: true
+          });
+          const tursoSynced = saved?.tursoSynced !== false;
+          if (tursoSynced && typeof store.markLegacySynced === 'function') {
+            await store.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+            await store.flushSave();
+          }
+          sendJson(res, 200, {
+            success: true,
+            tursoSynced,
+            ...(saved?.tursoError ? { tursoError: saved.tursoError } : {}),
+            quantity: nextQty,
+            deleted: nextQty === 0
+          });
+          return true;
+        }
+      }
+
+      sendJson(res, 404, { success: false, error: 'Carta non trovata nell\'inventario utente.' });
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
     }
@@ -2897,8 +3197,7 @@ async function handleScannerRequest(req, res, ctx) {
       const norm = (v) => String(v || '').trim().toLowerCase();
       const normGame = (g) => normalizeCanonicalGameId(g);
       const canonicalGameId = normalizeCanonicalGameId(gameId);
-      const language = String(rawLanguage || (canonicalGameId === 'riftbound' ? 'Inglese (EN)' : 'Italiano (ITA)')).trim()
-        || (canonicalGameId === 'riftbound' ? 'Inglese (EN)' : 'Italiano (ITA)');
+      const language = normalizeCanonicalLanguage(rawLanguage, canonicalGameId);
 
       const findLegacyCardIndex = (cardsList) => {
         const targetId = inventoryId || id || key;
