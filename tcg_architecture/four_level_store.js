@@ -401,7 +401,6 @@ class FourLevelCatalogStore {
   }
 
   async ensureLoaded(legacyPortfolioGetter) {
-    let loadedFromDb = false;
     if (!this.loaded) {
       this.loaded = true;
       try {
@@ -416,33 +415,16 @@ class FourLevelCatalogStore {
             ...fromDb
           };
           this._pruneProcessedOpIds();
-          loadedFromDb = true;
-        } else if (legacyPortfolioGetter) {
+          // Source of Truth su Turso presente: non re-importare MAI da legacyPortfolioGetter
+          return;
+        }
+        if (legacyPortfolioGetter) {
+          // Bootstrap iniziale consentito solo se four_level_store su Turso è completamente assente/vergine
           const legacy = legacyPortfolioGetter();
           await this.syncFromLegacyPortfolio(legacy);
-          return;
         }
       } catch (e) {
         console.error('[FourLevelCatalogStore] Errore caricamento da Turso:', e.message);
-      }
-    }
-
-    // Riallinea lo store a 4 livelli SOLO se il portfolio legacy ha un timestamp strettamente più recente
-    if (legacyPortfolioGetter) {
-      const legacy = legacyPortfolioGetter();
-      const legacyIso = String(legacy?.lastUpdatedIso || '');
-      const storeIso = String(this.data.legacyLastUpdatedIso || '');
-      const legacyIsoMs = legacyIso ? Date.parse(legacyIso) : 0;
-      const storeIsoMs = storeIso ? Date.parse(storeIso) : 0;
-      const hasInventory = Object.keys(this.data.inventory || {}).length > 0;
-
-      const strictlyNewerIso =
-        Number.isFinite(legacyIsoMs) &&
-        legacyIsoMs > 0 &&
-        (!Number.isFinite(storeIsoMs) || storeIsoMs <= 0 ? !loadedFromDb && !hasInventory : legacyIsoMs > storeIsoMs);
-
-      if (strictlyNewerIso) {
-        await this.syncFromLegacyPortfolio(legacy);
       }
     }
   }
@@ -1309,6 +1291,51 @@ class FourLevelCatalogStore {
         };
       })
       .sort((a, b) => (b.prices?.marketAvgEur || 0) - (a.prices?.marketAvgEur || 0));
+  }
+
+  /**
+   * Proiezione deterministica dello store legacy `cards` derivata 1:1 da four_level_store.
+   */
+  toLegacyCards() {
+    const items = this.getEnrichedInventory(null);
+    return items.map((item, idx) => {
+      const pc = item.prices || {};
+      const numId = idx + 1;
+      const resolvedPrice = Number(item.price || pc.marketAvgEur || pc.cmTrend || pc.ctTrend || pc.cmMin || pc.ctMin || 0) || 0;
+      return {
+        id: numId,
+        num: numId,
+        inventoryId: item.inventoryId,
+        game: normalizeCanonicalGameId(item.gameId || 'yugioh'),
+        name: item.name || item.englishName || 'Carta',
+        englishName: item.englishName || item.name || '',
+        expansion: item.expansion || '',
+        ...(item.setCode ? { expansionCode: item.setCode } : {}),
+        ...(item.collectorNumber ? { collectorNumber: item.collectorNumber } : {}),
+        ...(item.variantId ? { variantId: item.variantId } : {}),
+        code: item.code || (item.setCode && item.collectorNumber ? `${item.setCode}-${item.collectorNumber}` : ''),
+        rarity: item.rarity || 'Common',
+        finish: item.finish || 'Standard',
+        edition: item.edition || 'Standard',
+        artVariant: item.artVariant || 'standard',
+        language: item.language || 'Italiano (ITA)',
+        condition: 'Near Mint',
+        quantity: Math.max(1, Number(item.quantity) || 1),
+        cmMin: Number(pc.cmMin) || 0,
+        cmTrend: Number(pc.cmTrend) || 0,
+        ctMin: Number(pc.ctMin) || 0,
+        ctTrend: Number(pc.ctTrend) || 0,
+        ebMin: Number(pc.cmMin) || 0,
+        ebTrend: Number(pc.ebTrend || pc.cmTrend) || 0,
+        marketAvgEur: resolvedPrice,
+        price: resolvedPrice,
+        ...(item.priceSource ? { priceSource: item.priceSource } : {}),
+        blueprintId: item.externalIds?.cardtraderBlueprintId || null,
+        imageUrl: item.imageUrl || '',
+        imageUrlLarge: item.imageUrlLarge || item.imageUrl || '',
+        updatedAt: item.updatedAt || new Date().toISOString()
+      };
+    });
   }
 
   /**

@@ -3139,14 +3139,25 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // API: Get Full Portfolio & Wants (JSON)
+  // API: Get Full Portfolio & Wants (JSON) — proiezione derivata 1:1 da four_level_store
   if (req.url === '/api/portfolio' && req.method === 'GET') {
     try {
       const data = getStoredPortfolio();
+      let projectedCards = data.cards || [];
+      try {
+        const scannerStore = await getScannerStore({
+          ROOT_DIR,
+          getStoredPortfolio,
+          saveAllStores
+        });
+        if (scannerStore && scannerStore.loaded && typeof scannerStore.toLegacyCards === 'function') {
+          projectedCards = scannerStore.toLegacyCards();
+        }
+      } catch (_) {}
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
-        cards: data.cards || [],
+        cards: projectedCards,
         wants: data.wants || [],
         version: data.version || 0,
         lastUpdated: data.lastUpdated || new Date().toLocaleString("it-IT"),
@@ -3392,6 +3403,26 @@ async function bootstrap() {
   await hydrateJustTcgUsageFromDb();
   await hydrateProviderTokensFromDb();
   await loadStateFromTurso();
+  try {
+    const scannerStore = await getScannerStore({
+      ROOT_DIR,
+      getStoredPortfolio,
+      saveAllStores
+    });
+    if (scannerStore && scannerStore.loaded && typeof scannerStore.toLegacyCards === 'function') {
+      const projectedCards = scannerStore.toLegacyCards();
+      const legacyCount = Array.isArray(portfolioCache.cards) ? portfolioCache.cards.length : 0;
+      if (projectedCards.length !== legacyCount) {
+        console.log(`[Boot Sync] Riallineamento legacy cards (${legacyCount} -> ${projectedCards.length}) da four_level_store...`);
+        await saveAllStores(projectedCards, portfolioCache.wants || [], new Date().toLocaleString('it-IT'), {
+          forceReplace: true,
+          allowShrink: true
+        });
+      }
+    }
+  } catch (bootSyncErr) {
+    console.warn('[Boot Sync] Errore riallineamento iniziale da four_level_store:', bootSyncErr.message);
+  }
   await hydrateGeminiKeyFromDb();
   await metaDeckRepository.hydrateFromDb('yugioh');
 

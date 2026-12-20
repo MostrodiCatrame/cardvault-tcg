@@ -792,10 +792,32 @@ async function syncVariantToLegacyStores(ctx, enrichedVariant, language, deltaQt
 
 async function syncVariantsBatchToLegacyStores(ctx, entries) {
   try {
-    const current = ctx.getStoredPortfolio();
-    const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
+    const current = ctx.getStoredPortfolio ? ctx.getStoredPortfolio() : { cards: [], wants: [] };
     const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
 
+    // Source of Truth unica: rigenera integralmente `cards` da four_level_store
+    if (sharedCatalogStore && sharedCatalogStore.loaded && typeof sharedCatalogStore.toLegacyCards === 'function') {
+      await sharedCatalogStore.flushSave();
+      const projectedCards = sharedCatalogStore.toLegacyCards();
+      const saved = await ctx.saveAllStores(projectedCards, wants, new Date().toLocaleString('it-IT'), {
+        forceReplace: true,
+        allowShrink: true
+      });
+      const tursoSynced = saved?.tursoSynced !== false;
+      if (tursoSynced && typeof sharedCatalogStore.markLegacySynced === 'function') {
+        await sharedCatalogStore.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
+        await sharedCatalogStore.flushSave();
+      }
+      return {
+        tursoSynced,
+        tursoError: saved?.tursoError || null,
+        lastUpdated: saved?.lastUpdated,
+        lastUpdatedIso: saved?.lastUpdatedIso,
+        totalCards: projectedCards.length
+      };
+    }
+
+    const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
     let changed = false;
     let hasShrink = false;
     for (const entry of entries || []) {
@@ -1536,6 +1558,7 @@ async function handleScannerRequest(req, res, ctx) {
 
         await store.save();
         await store.flushSave();
+        await syncVariantsBatchToLegacyStores(ctx, []);
       }
 
       sendJson(res, 200, {
@@ -1675,6 +1698,37 @@ async function handleScannerRequest(req, res, ctx) {
       }
 
       sendJson(res, 404, { success: false, error: 'Carta non trovata nell\'inventario utente.' });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  // Endpoint di pulizia/allineamento esplicito: sovrascrive lo store legacy `cards` su Turso da four_level_store
+  if (urlPath === '/api/arch/inventory/sync-legacy-from-arch' && req.method === 'POST') {
+    if (!checkWriteAuth()) {
+      sendJson(res, 401, {
+        success: false,
+        error: 'Sessione 2FA richiesta per riallineare lo store legacy.'
+      });
+      return true;
+    }
+    try {
+      await store.flushSave();
+      const syncRes = await syncVariantsBatchToLegacyStores(ctx, []);
+      const projected = typeof store.toLegacyCards === 'function' ? store.toLegacyCards() : [];
+      const byGame = {};
+      for (const c of projected) {
+        const g = normalizeCanonicalGameId(c.game || 'yugioh');
+        byGame[g] = (byGame[g] || 0) + 1;
+      }
+      sendJson(res, 200, {
+        success: true,
+        tursoSynced: Boolean(syncRes?.tursoSynced),
+        ...(syncRes?.tursoError ? { tursoError: syncRes.tursoError } : {}),
+        totalCards: projected.length,
+        byGame
+      });
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
     }
@@ -3315,31 +3369,10 @@ async function handleScannerRequest(req, res, ctx) {
           storeOk = storeFlush?.ok !== false;
         }
 
-        // Sincronizza sempre su Turso legacy portfolio (tabella cards)
-        let tursoSynced = true;
-        let tursoError = null;
-        if (ctx.getStoredPortfolio && ctx.saveAllStores) {
-          const current = ctx.getStoredPortfolio();
-          const cards = Array.isArray(current.cards) ? current.cards.slice() : [];
-          const wants = Array.isArray(current.wants) ? current.wants.slice() : [];
-          const matchIdx = findLegacyCardIndex(cards);
-          if (matchIdx >= 0) {
-            cards[matchIdx] = {
-              ...cards[matchIdx],
-              price: finalPrice,
-              priceSource: finalSource,
-              updatedAt: nowIso
-            };
-            const saved = await ctx.saveAllStores(cards, wants, new Date().toLocaleString('it-IT'), {
-              forceReplace: true
-            });
-            tursoSynced = saved?.tursoSynced !== false;
-            tursoError = saved?.tursoError || null;
-            if (tursoSynced && typeof store.markLegacySynced === 'function') {
-              await store.markLegacySynced(0, saved?.lastUpdated, saved?.lastUpdatedIso);
-            }
-          }
-        }
+        // Sincronizza sempre su Turso legacy portfolio (proiezione da four_level_store)
+        const legacySync = await syncVariantsBatchToLegacyStores(ctx, []);
+        const tursoSynced = Boolean(legacySync?.tursoSynced);
+        const tursoError = legacySync?.tursoError || null;
 
         const finalSynced = Boolean(storeOk && tursoSynced);
         if (clientOpId && finalSynced) {
