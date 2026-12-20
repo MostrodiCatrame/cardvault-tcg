@@ -355,17 +355,20 @@ function buildGeminiPrompts(promptGameId) {
       'CRITICAL CHARACTER DISAMBIGUATION for bottom-left setCode and collectorNumber: ' +
       'never confuse 0 vs O vs 8 vs B, 1 vs I vs L, 5 vs S, 2 vs Z. ' +
       'Never hallucinate unreadable characters: if glare or cropping hides part of a code, leave that field as "" and set collectorConfidence to "low" or "medium". ' +
+      'Preserve any trailing letter suffix on collectorNumber (e.g. "020a/167", "029a"): NEVER truncate the letter "a". ' +
+      'On Alternate Art cards the bottom-right rarity gem may still show the base rarity (e.g. orange pentagon Epic), so the letter suffix ("a") in collectorNumber takes precedence over the gem to identify Alternate Art. ' +
       'Return STRICT JSON only matching: ' +
-      '{ "cards": [{ "name": "", "setCode": "", "collectorNumber": "", "rarityHint": "", "bottomSymbol": "", "language": "EN", "collectorConfidence": "high|medium|low", "confidence": "high|medium|low" }] }.';
+      '{ "cards": [{ "name": "", "setCode": "", "collectorNumber": "", "setTotal": "", "rarityHint": "", "bottomSymbol": "", "language": "EN", "collectorConfidence": "high|medium|low", "confidence": "high|medium|low" }] }.';
 
     const rbUserPrompt =
       'Active gameId: "riftbound". Riftbound TCG card OCR. ' +
       'Inspect the bottom-left corner AND the card title at the center of the card carefully and return STRICT JSON: ' +
       '{ "cards": [{ ' +
       '"name": "main card name read at the center of the card (handle multi-line titles, Name - Subtitle format, and full-art/alt-art cards)", ' +
-      '"setCode": "3-4 char set code at bottom-left (e.g. OGN, SFD, UNL, LGC, VEN), or empty string if absent/unreadable", ' +
-      '"collectorNumber": "collector number at bottom-left preserving any letter/symbol suffix or slash (e.g. 029, 029/221, 255, R02A, 029a, 029★)", ' +
-      '"rarityHint": "visible rarity or symbol if readable, else empty string", ' +
+      '"setCode": "3-4 char set code at bottom-left (e.g. OGN, SFD, UNL, LGC, VEN, RAD), or empty string if absent/unreadable", ' +
+      '"collectorNumber": "collector number at bottom-left preserving ANY letter/symbol suffix or slash (e.g. 020a/167, 029a, 029/221, 255, R02A, 029★) — NEVER truncate trailing letter suffixes like a", ' +
+      '"setTotal": "numeric denominator after the slash if visible (e.g. 167 from 020a/167, or 221 from 029/221), else empty string", ' +
+      '"rarityHint": "visible rarity or symbol if readable (note: Alternate Art cards keep the base rarity gem, so rely on the collectorNumber suffix a), else empty string", ' +
       '"bottomSymbol": "\\"star\\" if ★/foil/special stamp appears at bottom, \\"dot\\" if • appears, otherwise empty string", ' +
       '"language": "language code if readable (EN, IT, CN, JP, etc.), default EN", ' +
       '"collectorConfidence": "high|medium|low reliability of reading the bottom-left corner", ' +
@@ -436,6 +439,10 @@ function parseCardEntry(gameId, rawCard) {
   let setCode = null;
   let collectorNumber = null;
   let printedTotalY = null;
+  let setTotal = null;
+  let isAltArt = false;
+  let artVariant = null;
+  let numericCollectorNumber = null;
   let fullPrintedCode = null;
   let languageIso = rawCard?.language
     ? normalizeLanguageIso(rawCard.language)
@@ -487,9 +494,26 @@ function parseCardEntry(gameId, rawCard) {
   } else if (storeGameId === 'riftbound') {
     if (rawSet) setCode = rawSet.replace(/[^A-Z0-9]/gi, '').toUpperCase() || null;
     const normRift = riftboundDotggService.normalizeRiftboundCollectorNumber(rawNum, setCode || '');
+    const rawSetTotalDigits = String(rawCard?.setTotal || '').replace(/\D/g, '');
+    const parsedSetTotal = rawSetTotalDigits ? parseInt(rawSetTotalDigits, 10) : null;
+    if (normRift.printedTotalY) {
+      setTotal = normRift.printedTotalY;
+      printedTotalY = normRift.printedTotalY;
+    } else if (Number.isFinite(parsedSetTotal) && parsedSetTotal > 0) {
+      setTotal = parsedSetTotal;
+      printedTotalY = parsedSetTotal;
+    }
     if (normRift.raw) {
       collectorNumber = normRift.base || normRift.raw.toUpperCase();
-      if (normRift.printedTotalY) printedTotalY = normRift.printedTotalY;
+      const altMatch = /^0*(\d+)a$/i.exec(normRift.base || '');
+      if (altMatch) {
+        isAltArt = true;
+        artVariant = 'alternate_art';
+        numericCollectorNumber = parseInt(altMatch[1], 10);
+      } else {
+        const numMatch = /^0*(\d+)/.exec(normRift.base || '');
+        if (numMatch) numericCollectorNumber = parseInt(numMatch[1], 10);
+      }
       if (setCode && collectorNumber) fullPrintedCode = `${setCode}-${collectorNumber}`;
     }
   } else {
@@ -536,6 +560,10 @@ function parseCardEntry(gameId, rawCard) {
     bottomSymbol,
     fullPrintedCode,
     printedTotalY,
+    setTotal,
+    isAltArt,
+    artVariant,
+    numericCollectorNumber,
     languageIso,
     edition: normalizeEdition(storeGameId, rawCard?.edition),
     observedFinish: String(rawCard?.finish || '').trim(),
@@ -1379,24 +1407,57 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
 
     const rbCards = Array.isArray(lookup.cards) ? lookup.cards : [];
     if (rbCards.length > 0) {
+      const isAltArtBaseFallback = Boolean(lookup.altArtBaseFallback && extracted.isAltArt);
+      const isOvernumberedFromNumber = Boolean(
+        extracted.numericCollectorNumber &&
+        extracted.setTotal &&
+        extracted.setTotal > 0 &&
+        extracted.numericCollectorNumber > extracted.setTotal
+      );
+      const preservedAltCollector = extracted.collectorNumber
+        ? (extracted.setTotal
+          ? `${String(extracted.collectorNumber).toLowerCase()}/${extracted.setTotal}`
+          : String(extracted.collectorNumber).toLowerCase())
+        : '';
+
       extracted.riftboundMatchedBy = lookup.matchedBy || 'name';
-      extracted.riftboundPrintVariants = rbCards.map((c) => {
+      extracted.riftboundAltArtBaseFallback = isAltArtBaseFallback;
+      extracted.riftboundPrintVariants = rbCards.map((c, idx) => {
         const idParts = String(c.id || '').split('-');
         const cSetCode = String(idParts[0] || '').toUpperCase();
-        const cColNum = String(idParts.slice(1).join('-') || '').toUpperCase();
-        const finishes = riftboundDotggService.deriveRiftboundFinishes(c);
-        const treatment = riftboundDotggService.deriveRiftboundTreatment(c, cColNum);
-        const normP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Normale');
-        const foilP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Foil');
+        let cColNum = String(idParts.slice(1).join('-') || '').toUpperCase();
+        let cCode = c.id;
+        let cRarity = riftboundDotggService.normalizeRiftboundRarity(c.rarity) || 'Common';
+
+        const isPrimaryExact = Boolean(lookup.exactCard && c.id === lookup.exactCard.id) || idx === 0;
+        if (isAltArtBaseFallback && isPrimaryExact) {
+          cRarity = 'Alternate Art';
+          if (preservedAltCollector) cColNum = preservedAltCollector;
+          if (cSetCode && extracted.collectorNumber) cCode = `${cSetCode}-${extracted.collectorNumber}`;
+        } else if (extracted.isAltArt && lookup.exactCard && c.id === lookup.exactCard.id) {
+          cRarity = 'Alternate Art';
+        } else if (isOvernumberedFromNumber && isPrimaryExact && cRarity !== 'Alternate Art') {
+          cRarity = 'Overnumbered';
+        }
+
+        const effectiveCard = { ...c, rarity: cRarity };
+        const finishes = riftboundDotggService.deriveRiftboundFinishes(effectiveCard);
+        const treatment = (isAltArtBaseFallback && isPrimaryExact) || cRarity === 'Alternate Art'
+          ? { treatmentLabel: 'Alternate Art', artVariant: 'alternate_art' }
+          : (cRarity === 'Overnumbered'
+            ? { treatmentLabel: 'Overnumbered', artVariant: 'overnumbered' }
+            : riftboundDotggService.deriveRiftboundTreatment(effectiveCard, cColNum));
+        const normP = riftboundDotggService.extractRiftboundPriceByFinish(effectiveCard, 'Normale');
+        const foilP = riftboundDotggService.extractRiftboundPriceByFinish(effectiveCard, 'Foil');
         const imgHttps = ensureHttpsUrl(c.imageUrl);
         return {
           dotggId: c.id,
-          code: c.id,
+          code: cCode,
           setCode: cSetCode,
           setName: c.setName || cSetCode,
           collectorNumber: cColNum,
           name: c.name,
-          rarity: c.rarity || 'Common',
+          rarity: cRarity,
           domains: Array.isArray(c.domains) ? c.domains : [],
           cardType: Array.isArray(c.type) ? c.type : [],
           supertype: c.supertype || '',
@@ -1414,8 +1475,13 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
         };
       });
 
-      const primaryFinishes = extracted.riftboundPrintVariants[0].finishes || ['Normale'];
-      if (extracted.bottomSymbol === 'star' || (primaryFinishes.length === 1 && primaryFinishes[0] === 'Foil')) {
+      const primaryPv = extracted.riftboundPrintVariants[0];
+      const primaryFinishes = primaryPv.finishes || ['Normale'];
+      if (
+        riftboundDotggService.isRiftboundHigherRarity(primaryPv.rarity) ||
+        extracted.bottomSymbol === 'star' ||
+        (primaryFinishes.length === 1 && primaryFinishes[0] === 'Foil')
+      ) {
         extracted.riftboundSuggestedFinish = 'Foil';
       } else {
         extracted.riftboundSuggestedFinish = 'Normale';
@@ -1424,7 +1490,11 @@ async function hydrateExternalCandidatesFast(extracted, gameId, catalogStore) {
       if (lookup.exactCard) {
         const exParts = String(lookup.exactCard.id || '').split('-');
         if (exParts[0]) extracted.setCode = exParts[0].toUpperCase();
-        if (exParts.length > 1) extracted.collectorNumber = exParts.slice(1).join('-').toUpperCase();
+        if (!isAltArtBaseFallback && exParts.length > 1) {
+          extracted.collectorNumber = exParts.slice(1).join('-').toUpperCase();
+        } else if (isAltArtBaseFallback && preservedAltCollector) {
+          extracted.collectorNumber = preservedAltCollector;
+        }
         if (lookup.exactCard.name) extracted.canonicalEnglishName = lookup.exactCard.name;
       }
 
@@ -1829,6 +1899,8 @@ async function resolveCandidatesAndConfidenceBand({
     const matchedBy = extracted.riftboundMatchedBy || 'name';
     const primaryPrint = printVariants[0];
     const finishes = Array.isArray(primaryPrint.finishes) ? primaryPrint.finishes : [];
+    const primaryRarity = riftboundDotggService.normalizeRiftboundRarity(primaryPrint.rarity);
+    const isHigherRarity = riftboundDotggService.isRiftboundHigherRarity(primaryRarity);
     const matchingVar = primaryVariants.find(
       (v) => String(v.finish || '').toLowerCase() === String(suggestedFinish || '').toLowerCase()
     );
@@ -1836,12 +1908,25 @@ async function resolveCandidatesAndConfidenceBand({
       preselectedVariantId = matchingVar.variantId;
     }
 
-    if (matchedBy === 'code' && printVariants.length === 1 && finishes.length === 1 && extracted.collectorConfidence !== 'low') {
+    if (extracted.riftboundAltArtBaseFallback) {
+      confidenceBand = 'B';
+      needsReview = true;
+      reviewReason = 'riftbound_multiple_printings';
+      suggestedArtVariant = 'alternate_art';
+      bandReason = 'Riftbound • Alternate Art (suffisso a) rilevata: record base agganciato per prezzo/metadati — conferma.';
+    } else if (
+      matchedBy === 'code' &&
+      printVariants.length === 1 &&
+      (finishes.length === 1 || isHigherRarity) &&
+      extracted.collectorConfidence !== 'low'
+    ) {
       confidenceBand = 'A';
       needsReview = false;
       reviewReason = null;
-      bandReason = 'Riftbound • Stampa e finish univoci confermati da codice set + numero.';
-    } else if (printVariants.length === 1 && finishes.length > 1) {
+      bandReason = isHigherRarity
+        ? 'Riftbound • Stampa e finish Foil univoci confermati da codice set + numero.'
+        : 'Riftbound • Stampa e finish univoci confermati da codice set + numero.';
+    } else if (!isHigherRarity && printVariants.length === 1 && finishes.length > 1) {
       confidenceBand = 'B';
       needsReview = true;
       reviewReason = 'riftbound_finish_selection';

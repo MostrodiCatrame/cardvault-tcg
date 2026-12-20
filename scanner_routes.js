@@ -3297,7 +3297,10 @@ async function handleScannerRequest(req, res, ctx) {
         let finalVariantId = variantId;
         const effectiveGameId = normalizeCanonicalGameId(variantObj.gameId || canonicalGameId);
         const rawReqRarity = rarity ? String(rarity).trim() : '';
-        const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
+        const cleanedReqRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
+        const requestedRarity = (effectiveGameId === 'riftbound' && cleanedReqRarity)
+          ? (riftboundDotggService.normalizeRiftboundRarity(cleanedReqRarity) || cleanedReqRarity)
+          : cleanedReqRarity;
         const safeArtInput = artVariant || 'standard';
         const requestedArtVariant = safeArtInput
           ? ((effectiveGameId === 'mtg' || effectiveGameId === 'riftbound')
@@ -3309,9 +3312,13 @@ async function handleScannerRequest(req, res, ctx) {
         let requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
         const requestedFinish = normalizeCanonicalFinish(finish, effectiveGameId);
         const nextRarity = requestedRarity || variantObj.rarity;
-        const nextFinish = requestedFinish || (requestedRarity && requestedRarity !== variantObj.rarity
-          ? inferFinishFromRarity(nextRarity)
-          : normalizeCanonicalFinish(variantObj.finish, effectiveGameId));
+        const nextFinish = requestedFinish || (effectiveGameId === 'riftbound'
+          ? (riftboundDotggService.isRiftboundHigherRarity(nextRarity)
+            ? 'Foil'
+            : (normalizeCanonicalFinish(variantObj.finish, 'riftbound') || 'Normale'))
+          : (requestedRarity && requestedRarity !== variantObj.rarity
+            ? inferFinishFromRarity(nextRarity)
+            : normalizeCanonicalFinish(variantObj.finish, effectiveGameId)));
 
         let rbPricing = null;
         if (effectiveGameId === 'riftbound') {
@@ -3698,7 +3705,10 @@ async function handleScannerRequest(req, res, ctx) {
 
         const effectiveGameId = normalizeCanonicalGameId(variantObj.gameId || gameId || 'yugioh');
         const rawReqRarity = rarity ? String(rarity).trim() : '';
-        const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
+        const cleanedReqRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
+        const requestedRarity = (effectiveGameId === 'riftbound' && cleanedReqRarity)
+          ? (riftboundDotggService.normalizeRiftboundRarity(cleanedReqRarity) || cleanedReqRarity)
+          : cleanedReqRarity;
         const safeArtInput = artVariant || 'standard';
         const requestedArtVariant = safeArtInput
           ? ((effectiveGameId === 'mtg' || effectiveGameId === 'riftbound')
@@ -3710,9 +3720,13 @@ async function handleScannerRequest(req, res, ctx) {
         let requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
         const requestedFinish = normalizeCanonicalFinish(finish, effectiveGameId);
         const nextRarity = requestedRarity || variantObj.rarity;
-        const nextFinish = requestedFinish || (requestedRarity && requestedRarity !== variantObj.rarity
-          ? inferFinishFromRarity(nextRarity)
-          : normalizeCanonicalFinish(variantObj.finish, effectiveGameId));
+        const nextFinish = requestedFinish || (effectiveGameId === 'riftbound'
+          ? (riftboundDotggService.isRiftboundHigherRarity(nextRarity)
+            ? 'Foil'
+            : (normalizeCanonicalFinish(variantObj.finish, 'riftbound') || 'Normale'))
+          : (requestedRarity && requestedRarity !== variantObj.rarity
+            ? inferFinishFromRarity(nextRarity)
+            : normalizeCanonicalFinish(variantObj.finish, effectiveGameId)));
 
         let rbPricing = null;
         if (effectiveGameId === 'riftbound') {

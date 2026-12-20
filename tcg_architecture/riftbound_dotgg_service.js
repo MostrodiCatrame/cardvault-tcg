@@ -23,6 +23,56 @@ const TTL_CATALOG_MS = 24 * 60 * 60 * 1000; // 24h
 const TTL_DECKS_MS = 6 * 60 * 60 * 1000; // 6h
 const TTL_PRICES_MS = 12 * 60 * 60 * 1000; // 12h
 
+const RIFTBOUND_RARITIES = [
+  'Common',
+  'Uncommon',
+  'Rare',
+  'Epic',
+  'Alternate Art',
+  'Overnumbered',
+  'Showcase'
+];
+
+const RIFTBOUND_HIGHER_RARITIES = new Set([
+  'Rare',
+  'Epic',
+  'Alternate Art',
+  'Overnumbered',
+  'Showcase',
+  'Signed'
+]);
+
+function normalizeRiftboundRarity(rawRarity) {
+  const s = String(rawRarity || '').trim().toLowerCase();
+  if (!s) return '';
+  if (
+    s === 'alt art' ||
+    s === 'alt' ||
+    s === 'alternate' ||
+    s === 'alternative' ||
+    s === 'alternate art' ||
+    s.includes('alt art') ||
+    s.includes('alternate') ||
+    s.includes('alternative')
+  ) {
+    return 'Alternate Art';
+  }
+  if (s === 'overnumber' || s === 'overnumbered' || s.includes('overnumber')) {
+    return 'Overnumbered';
+  }
+  if (s === 'showcase' || s.includes('showcase')) return 'Showcase';
+  if (s === 'signed' || s.includes('signed')) return 'Signed';
+  if (s === 'epic' || s.includes('epic')) return 'Epic';
+  if (s === 'uncommon' || s.includes('uncommon')) return 'Uncommon';
+  if (s === 'common' || s.includes('common')) return 'Common';
+  if (s === 'rare' || s.includes('rare')) return 'Rare';
+  return String(rawRarity || '').trim();
+}
+
+function isRiftboundHigherRarity(rarity) {
+  return RIFTBOUND_HIGHER_RARITIES.has(normalizeRiftboundRarity(rarity));
+}
+
 const memCache = {
   sets: null, // { data, expiresAt, fetchedAt }
   cards: null, // { data, expiresAt, fetchedAt }
@@ -194,7 +244,7 @@ function normalizeRiftboundCard(raw) {
     supertype: String(raw.supertype || '').trim(),
     tags,
     setName: String(raw.set_name || '').trim(),
-    rarity: String(raw.rarity || '').trim(),
+    rarity: normalizeRiftboundRarity(raw.rarity) || String(raw.rarity || '').trim(),
     imageUrl: String(raw.image || '').trim(),
     imageBackUrl: String(raw.image_back || '').trim(),
     hasBack: raw.hasback === '1' || raw.hasback === 1 || raw.hasback === true,
@@ -237,40 +287,43 @@ function extractRiftboundPriceByFinish(card, finish = 'nonfoil') {
     return { unitPrice: 0, eurPrice: 0, isEstimate: false, sourceFinish: null };
   }
   const target = normalizeFinishTarget(finish);
+  const higherRarity = isRiftboundHigherRarity(card.rarity);
   const cmPrice = toNum(card.cmPrice);
   const cmFoilPrice = toNum(card.cmFoilPrice);
   const usdPrice = toNum(card.usdPrice ?? card.price);
   const usdFoilPrice = toNum(card.usdFoilPrice ?? card.foilPrice);
   const usdToEur = (v) => (v > 0 ? Number((v * 0.92).toFixed(2)) : 0);
 
-  if (target === 'foil') {
+  if (target === 'foil' || higherRarity) {
     if (cmFoilPrice > 0) {
       const p = Number(cmFoilPrice.toFixed(2));
       return { unitPrice: p, eurPrice: p, isEstimate: false, sourceFinish: 'foil' };
+    }
+    if (higherRarity && cmPrice > 0) {
+      const p = Number(cmPrice.toFixed(2));
+      return { unitPrice: p, eurPrice: p, isEstimate: false, sourceFinish: 'nonfoil' };
     }
     const estFoil = usdToEur(usdFoilPrice);
     if (estFoil > 0) {
       return { unitPrice: estFoil, eurPrice: estFoil, isEstimate: true, sourceFinish: 'foil' };
     }
+    if (higherRarity) {
+      const estUsd = usdToEur(usdPrice);
+      if (estUsd > 0) {
+        return { unitPrice: estUsd, eurPrice: estUsd, isEstimate: true, sourceFinish: 'nonfoil' };
+      }
+    }
     return { unitPrice: 0, eurPrice: 0, isEstimate: false, sourceFinish: null };
   }
 
-  // Normale / nonfoil
+  // Normale / nonfoil (Common / Uncommon)
   if (cmPrice > 0) {
     const p = Number(cmPrice.toFixed(2));
     return { unitPrice: p, eurPrice: p, isEstimate: false, sourceFinish: 'nonfoil' };
   }
-  if (cmFoilPrice > 0) {
-    const p = Number(cmFoilPrice.toFixed(2));
-    return { unitPrice: p, eurPrice: p, isEstimate: false, sourceFinish: 'foil' };
-  }
   const estUsd = usdToEur(usdPrice);
   if (estUsd > 0) {
     return { unitPrice: estUsd, eurPrice: estUsd, isEstimate: true, sourceFinish: 'nonfoil' };
-  }
-  const estUsdFoil = usdToEur(usdFoilPrice);
-  if (estUsdFoil > 0) {
-    return { unitPrice: estUsdFoil, eurPrice: estUsdFoil, isEstimate: true, sourceFinish: 'foil' };
   }
   return { unitPrice: 0, eurPrice: 0, isEstimate: false, sourceFinish: null };
 }
@@ -509,6 +562,9 @@ function buildRiftboundIdCandidates(setCode, collectorNumber) {
 
 function deriveRiftboundFinishes(card) {
   if (!card || typeof card !== 'object') return ['Normale'];
+  if (isRiftboundHigherRarity(card.rarity)) {
+    return ['Foil'];
+  }
   const cmPrice = toNum(card.cmPrice);
   const cmFoilPrice = toNum(card.cmFoilPrice);
   const hasNormal = String(card.hasNormal ?? '');
@@ -526,16 +582,22 @@ function deriveRiftboundFinishes(card) {
 }
 
 function deriveRiftboundTreatment(card, collectorNumber = '') {
-  const col = String(collectorNumber || '').toUpperCase();
-  const rar = String(card?.rarity || '').toLowerCase();
+  const col = String(collectorNumber || '').split('/')[0].trim().toUpperCase();
+  const rar = normalizeRiftboundRarity(card?.rarity).toLowerCase();
   if (card?.promo || rar.includes('promo')) {
     return { treatmentLabel: 'Promo', artVariant: 'promo' };
   }
-  if (rar.includes('overnumbered') || rar.includes('showcase')) {
+  if (rar === 'signed') {
+    return { treatmentLabel: 'Signed', artVariant: 'signed' };
+  }
+  if (rar === 'overnumbered') {
+    return { treatmentLabel: 'Overnumbered', artVariant: 'overnumbered' };
+  }
+  if (rar === 'showcase') {
     return { treatmentLabel: 'Showcase', artVariant: 'showcase' };
   }
-  if (rar.includes('alt') || /[A-Z]$/.test(col)) {
-    return { treatmentLabel: 'Alt Art', artVariant: 'alt-art' };
+  if (rar === 'alternate art' || /^\d+A$/i.test(col) || /[A-Z]$/.test(col)) {
+    return { treatmentLabel: 'Alternate Art', artVariant: 'alternate_art' };
   }
   return { treatmentLabel: 'Normal', artVariant: 'standard' };
 }
@@ -603,7 +665,7 @@ function collectRelatedRiftboundVariants(anchorCard, catalog, preferredSetCode =
 
 function lookupRiftboundCatalog({ setCode = '', collectorNumber = '', name = '', englishName = '', collectorConfidence = 'medium', catalog }) {
   if (!catalog || !catalog.byId) {
-    return { cards: [], matchedBy: null, exactCard: null, crossCheckMismatch: false };
+    return { cards: [], matchedBy: null, exactCard: null, crossCheckMismatch: false, altArtBaseFallback: false };
   }
 
   const cleanSet = String(setCode || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
@@ -611,6 +673,7 @@ function lookupRiftboundCatalog({ setCode = '', collectorNumber = '', name = '',
   let exactCard = null;
   let matchedBy = null;
   let crossCheckMismatch = false;
+  let altArtBaseFallback = false;
 
   // Priority 1 — Code (setCode + collectorNumber)
   if (cleanSet && collectorNumber) {
@@ -628,11 +691,33 @@ function lookupRiftboundCatalog({ setCode = '', collectorNumber = '', name = '',
         break;
       }
     }
+
+    // Fallback for Alt-Art suffix (e.g. 020a) when RAD-020a is not yet in DotGG but base RAD-020 exists
+    if (!exactCard && !crossCheckMismatch) {
+      const normCol = normalizeRiftboundCollectorNumber(collectorNumber, cleanSet);
+      const altMatch = /^0*(\d+)a$/i.exec(normCol.base || '');
+      if (altMatch) {
+        const baseDigits = altMatch[1];
+        const baseCandidates = buildRiftboundIdCandidates(cleanSet, baseDigits);
+        for (const baseCid of baseCandidates) {
+          if (catalog.byId.has(baseCid)) {
+            const baseHit = catalog.byId.get(baseCid);
+            const shouldCheckName = ocrNames.length > 0 && collectorConfidence !== 'high';
+            if (!shouldCheckName || riftboundNamesCoherent(ocrNames, baseHit)) {
+              exactCard = baseHit;
+              matchedBy = 'code';
+              altArtBaseFallback = true;
+            }
+            break;
+          }
+        }
+      }
+    }
   }
 
   if (exactCard) {
     const cards = collectRelatedRiftboundVariants(exactCard, catalog, cleanSet);
-    return { cards, matchedBy, exactCard, crossCheckMismatch };
+    return { cards, matchedBy, exactCard, crossCheckMismatch, altArtBaseFallback };
   }
 
   // Priority 2 — Name at center (+ optional setCode)
@@ -703,6 +788,9 @@ function lookupRiftboundCatalog({ setCode = '', collectorNumber = '', name = '',
 }
 
 module.exports = {
+  RIFTBOUND_RARITIES,
+  normalizeRiftboundRarity,
+  isRiftboundHigherRarity,
   normalizeRiftboundName,
   normalizeRiftboundCard,
   normalizeRiftboundCollectorNumber,

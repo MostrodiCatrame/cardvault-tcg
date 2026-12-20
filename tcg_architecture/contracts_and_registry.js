@@ -342,6 +342,7 @@ const RiftboundCompartment = {
   expansionPolicy: {
     playsetLimit: 3,
     defaultBinderGrid: '3x3',
+    allowedRarities: ['Common', 'Uncommon', 'Rare', 'Epic', 'Alternate Art', 'Overnumbered', 'Showcase'],
     isSecretSlot: (s) => Boolean(s.isSecret),
     parseSetCode: (rawCode) => {
       const parts = String(rawCode || '').toUpperCase().trim().split('-');
