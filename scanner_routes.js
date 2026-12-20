@@ -41,7 +41,7 @@ const {
   extractScryfallMechanics
 } = require('./tcg_architecture/mtg_scryfall_service');
 const { registry } = require('./tcg_architecture/contracts_and_registry');
-const { FourLevelCatalogStore, inferFinishFromRarity, normalizeCanonicalGameId } = require('./tcg_architecture/four_level_store');
+const { FourLevelCatalogStore, inferFinishFromRarity, normalizeCanonicalFinish, normalizeCanonicalGameId } = require('./tcg_architecture/four_level_store');
 const {
   computeStatisticalSynergies,
   computeSynergiesWithFallback,
@@ -2759,6 +2759,70 @@ async function handleScannerRequest(req, res, ctx) {
     return true;
   }
 
+  async function resolveRiftboundDotggPricingForConfirm({
+    store,
+    variantObj = null,
+    name = '',
+    code = '',
+    setCode = '',
+    dotggId = null,
+    finish = 'Normale',
+    payloadPrice = null
+  }) {
+    const numPayloadPrice = Number(payloadPrice);
+    const existingAvg = Number(variantObj?.priceCache?.marketAvgEur || 0);
+    const needsLookup =
+      !(numPayloadPrice > 0) && !(existingAvg > 0) ||
+      !dotggId ||
+      normalizeCanonicalFinish(finish, 'riftbound') !== normalizeCanonicalFinish(variantObj?.finish, 'riftbound');
+    if (!needsLookup) {
+      return {
+        dotggId: dotggId || variantObj?.externalIds?.dotggId || null,
+        unitPrice: numPayloadPrice > 0 ? numPayloadPrice : existingAvg,
+        isEstimate: Boolean(variantObj?.priceCache?.cmIsEstimate),
+        priceSource: variantObj?.priceCache?.priceSource || null
+      };
+    }
+
+    const concept = variantObj?.conceptId ? store.data.concepts[variantObj.conceptId] : null;
+    const printedCode = code || setCode || variantObj?.printedCode || '';
+    try {
+      const catalog = await riftboundDotggService.getCatalog();
+      const dotggCard = riftboundDotggService.findCardByInventoryItem(
+        {
+          name: concept?.localizedNames?.it || name || '',
+          englishName: concept?.canonicalName || name || '',
+          canonicalName: concept?.canonicalName || name || '',
+          code: printedCode,
+          printedCode,
+          externalIds: {
+            ...(variantObj?.externalIds || {}),
+            ...(dotggId ? { dotggId } : {})
+          }
+        },
+        catalog
+      );
+      if (dotggCard) {
+        const rbPrice = riftboundDotggService.extractRiftboundPriceByFinish(dotggCard, finish || 'Normale');
+        const resolvedUnit = rbPrice.unitPrice > 0 ? rbPrice.unitPrice : (numPayloadPrice > 0 ? numPayloadPrice : 0);
+        return {
+          dotggId: dotggId || dotggCard.id || null,
+          unitPrice: resolvedUnit,
+          isEstimate: rbPrice.unitPrice > 0 ? Boolean(rbPrice.isEstimate) : false,
+          priceSource: rbPrice.unitPrice > 0 ? (rbPrice.isEstimate ? 'dotgg_usd_est' : 'dotgg_cm') : null
+        };
+      }
+    } catch (err) {
+      console.error(`[DOTGG_CONFIRM_ERROR] code=${printedCode} msg=${err?.message || String(err)}`);
+    }
+    return {
+      dotggId: dotggId || variantObj?.externalIds?.dotggId || null,
+      unitPrice: numPayloadPrice > 0 ? numPayloadPrice : existingAvg,
+      isEstimate: false,
+      priceSource: numPayloadPrice > 0 ? 'client_payload' : null
+    };
+  }
+
   // Conferma Resoconto 1-Tap (supporta anche toggle 1-tap di Edizione e Lingua!)
   if (urlPath === '/api/scanner/confirm-variant' && req.method === 'POST') {
     if (!checkWriteAuth()) {
@@ -2785,12 +2849,13 @@ async function handleScannerRequest(req, res, ctx) {
         rarity,
         finish = null,
         edition,
-        artVariant = null,
+        artVariant = 'standard',
         scryfallId = null,
         dotggId = null,
         externalIds = null,
         blueprintId = null,
         cardtraderBlueprintId = null,
+        price = null,
         language: rawLanguage = null,
         gameId = 'yugioh',
         expansion = '',
@@ -3228,20 +3293,41 @@ async function handleScannerRequest(req, res, ctx) {
       let variantObj = variantId ? store.data.variants[variantId] : null;
 
       if (variantObj && numDelta >= 0) {
-        // Se l'utente ha cambiato edizione o rarità con i pill 1-tap,
-        // genera/allinea la variante corrispondente sullo stesso ExpansionSlot!
+        // Prepara e valida tutti i campi (inclusi gameId, artVariant, finish e lookup DotGG) PRIMA di mutare store.data
         let finalVariantId = variantId;
+        const effectiveGameId = normalizeCanonicalGameId(variantObj.gameId || canonicalGameId);
         const rawReqRarity = rarity ? String(rarity).trim() : '';
         const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
-        const requestedArtVariant = artVariant
-          ? ((variantObj.gameId === 'mtg' || variantObj.gameId === 'riftbound')
-            ? (String(artVariant).trim().toLowerCase() || 'standard')
-            : (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
+        const safeArtInput = artVariant || 'standard';
+        const requestedArtVariant = safeArtInput
+          ? ((effectiveGameId === 'mtg' || effectiveGameId === 'riftbound')
+            ? (String(safeArtInput).trim().toLowerCase() || 'standard')
+            : (String(safeArtInput).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
           : (variantObj.artVariant || 'standard');
         const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
         const requestedScryfallId = scryfallId || variantObj.externalIds?.scryfallId || null;
-        const requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
-        const requestedFinish = finish ? String(finish).trim() : '';
+        let requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
+        const requestedFinish = normalizeCanonicalFinish(finish, effectiveGameId);
+        const nextRarity = requestedRarity || variantObj.rarity;
+        const nextFinish = requestedFinish || (requestedRarity && requestedRarity !== variantObj.rarity
+          ? inferFinishFromRarity(nextRarity)
+          : normalizeCanonicalFinish(variantObj.finish, effectiveGameId));
+
+        let rbPricing = null;
+        if (effectiveGameId === 'riftbound') {
+          rbPricing = await resolveRiftboundDotggPricingForConfirm({
+            store,
+            variantObj,
+            name,
+            code,
+            setCode,
+            dotggId: requestedDotggId,
+            finish: nextFinish || 'Normale',
+            payloadPrice: price
+          });
+          if (rbPricing.dotggId) requestedDotggId = rbPricing.dotggId;
+        }
+
         const editionChanged = Boolean(edition && edition !== variantObj.edition);
         const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
         const finishChanged = Boolean(requestedFinish && requestedFinish !== variantObj.finish);
@@ -3249,11 +3335,16 @@ async function handleScannerRequest(req, res, ctx) {
         const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
         const scryChanged = Boolean(requestedScryfallId && requestedScryfallId !== variantObj.externalIds?.scryfallId);
         const dotggChanged = Boolean(requestedDotggId && requestedDotggId !== variantObj.externalIds?.dotggId);
-        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged || dotggChanged) {
+        const rbPriceResolved = Boolean(
+          effectiveGameId === 'riftbound' &&
+          rbPricing &&
+          rbPricing.unitPrice > 0 &&
+          !(Number(variantObj.priceCache?.marketAvgEur || 0) > 0)
+        );
+        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged || dotggChanged || rbPriceResolved) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
-          const nextRarity = requestedRarity || variantObj.rarity;
-          const nextFinish = requestedFinish || (rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish);
+          const hasRbPrice = Boolean(effectiveGameId === 'riftbound' && rbPricing && rbPricing.unitPrice > 0);
           const up = store.upsertCatalogChain({
             game: variantObj.gameId,
             name: concept.localizedNames?.it || concept.canonicalName,
@@ -3273,8 +3364,10 @@ async function handleScannerRequest(req, res, ctx) {
             blueprintId: requestedBpId,
             scryfallId: requestedScryfallId,
             dotggId: requestedDotggId,
-            cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
-            cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
+            cmMin: hasRbPrice ? rbPricing.unitPrice : (artChanged ? 0 : (variantObj.priceCache?.cmMin || 0)),
+            cmTrend: hasRbPrice ? rbPricing.unitPrice : (artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0)),
+            ...(hasRbPrice ? { cmIsEstimate: rbPricing.isEstimate, marketAvgEur: rbPricing.unitPrice } : {}),
+            ...(hasRbPrice && rbPricing.priceSource ? { priceSource: rbPricing.priceSource } : {}),
             ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),
             ctTrend: artChanged ? 0 : (variantObj.priceCache?.ctTrend || 0)
           });
@@ -3447,10 +3540,32 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
-      // Se ancora non esiste e delta > 0 con dati carta completi nel body, crea la voce in inventario
+      // Se ancora non esiste e delta > 0 con dati carta completi nel body, prepara/valida prima di creare la voce
       const resolvedCode = setCode || code || '';
       if (numDelta > 0 && (name || cardId) && resolvedCode) {
         const resolvedGame = canonicalGameId;
+        const normalizedFinish = normalizeCanonicalFinish(finish, resolvedGame)
+          || (resolvedGame === 'mtg' ? 'Non-Foil' : resolvedGame === 'riftbound' ? 'Normale' : 'Standard');
+        const safeArtInput = artVariant || 'standard';
+        const normalizedArt = (resolvedGame === 'mtg' || resolvedGame === 'riftbound')
+          ? (String(safeArtInput).trim().toLowerCase() || 'standard')
+          : (String(safeArtInput).trim().toLowerCase() === 'extended' ? 'extended' : 'standard');
+        let resolvedDotggId = dotggId || externalIds?.dotggId || null;
+        let rbPricing = null;
+        if (resolvedGame === 'riftbound') {
+          rbPricing = await resolveRiftboundDotggPricingForConfirm({
+            store,
+            variantObj: null,
+            name: name || cardId,
+            code: resolvedCode,
+            setCode: resolvedCode,
+            dotggId: resolvedDotggId,
+            finish: normalizedFinish,
+            payloadPrice: price
+          });
+          if (rbPricing.dotggId) resolvedDotggId = rbPricing.dotggId;
+        }
+        const hasRbPrice = Boolean(resolvedGame === 'riftbound' && rbPricing && rbPricing.unitPrice > 0);
         const up = store.upsertCatalogChain({
           game: resolvedGame,
           name: name || cardId,
@@ -3460,13 +3575,19 @@ async function handleScannerRequest(req, res, ctx) {
           expansionCode: resolvedCode,
           code: resolvedCode,
           rarity: rarity || 'Common',
-          finish: finish || (resolvedGame === 'mtg' ? 'Non-Foil' : 'Standard'),
-          edition: edition || (resolvedGame === 'mtg' ? 'Standard' : '1st Edition'),
-          artVariant: resolvedGame === 'mtg'
-            ? (String(artVariant || '').trim().toLowerCase() || 'standard')
-            : (String(artVariant || '').trim().toLowerCase() === 'extended' ? 'extended' : 'standard'),
+          finish: normalizedFinish,
+          edition: edition || (resolvedGame === 'mtg' || resolvedGame === 'riftbound' ? 'Standard' : '1st Edition'),
+          artVariant: normalizedArt,
           scryfallId: scryfallId || null,
+          dotggId: resolvedDotggId,
           blueprintId: cardtraderBlueprintId || blueprintId || null,
+          ...(hasRbPrice ? {
+            cmMin: rbPricing.unitPrice,
+            cmTrend: rbPricing.unitPrice,
+            cmIsEstimate: rbPricing.isEstimate,
+            marketAvgEur: rbPricing.unitPrice,
+            ...(rbPricing.priceSource ? { priceSource: rbPricing.priceSource } : {})
+          } : {}),
           language,
           imageUrl: String(imageUrl || '').replace(/^http:\/\//i, 'https://'),
           imageUrlLarge: String(imageUrlLarge || imageUrl || '').replace(/^http:\/\//i, 'https://')
@@ -3547,45 +3668,107 @@ async function handleScannerRequest(req, res, ctx) {
       let savedCount = 0;
       const results = [];
       const legacyEntries = [];
+      const preparedEntries = [];
 
+      // Fase 1: prepara e valida tutte le voci (incluso lookup DotGG Riftbound) PRIMA di mutare store.data
       for (const entry of items) {
         const {
           variantId,
           edition,
           rarity,
+          finish = null,
+          artVariant = 'standard',
+          scryfallId = null,
+          dotggId = null,
+          externalIds = null,
+          blueprintId = null,
+          cardtraderBlueprintId = null,
+          gameId = null,
+          price = null,
+          code = null,
+          setCode = null,
           language = 'Italiano (ITA)',
           deltaQty = 1,
           roiSignature = null
         } = entry || {};
         if (!variantId) continue;
 
-        let variantObj = store.data.variants[variantId];
+        const variantObj = store.data.variants[variantId];
         if (!variantObj) continue;
 
-        let finalVariantId = variantId;
+        const effectiveGameId = normalizeCanonicalGameId(variantObj.gameId || gameId || 'yugioh');
         const rawReqRarity = rarity ? String(rarity).trim() : '';
         const requestedRarity = (rawReqRarity && !/^\d+$/.test(rawReqRarity)) ? rawReqRarity : '';
-        const requestedArtVariant = artVariant
-          ? ((variantObj.gameId === 'mtg' || variantObj.gameId === 'riftbound')
-            ? (String(artVariant).trim().toLowerCase() || 'standard')
-            : (String(artVariant).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
+        const safeArtInput = artVariant || 'standard';
+        const requestedArtVariant = safeArtInput
+          ? ((effectiveGameId === 'mtg' || effectiveGameId === 'riftbound')
+            ? (String(safeArtInput).trim().toLowerCase() || 'standard')
+            : (String(safeArtInput).trim().toLowerCase() === 'extended' ? 'extended' : 'standard'))
           : (variantObj.artVariant || 'standard');
         const requestedBpId = cardtraderBlueprintId || blueprintId || variantObj.externalIds?.cardtraderBlueprintId || null;
         const requestedScryfallId = scryfallId || variantObj.externalIds?.scryfallId || null;
-        const requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
-        const requestedFinish = finish ? String(finish).trim() : '';
-        const editionChanged = Boolean(edition && edition !== variantObj.edition);
-        const rarityChanged = Boolean(requestedRarity && requestedRarity !== variantObj.rarity);
-        const finishChanged = Boolean(requestedFinish && requestedFinish !== variantObj.finish);
-        const artChanged = requestedArtVariant !== (variantObj.artVariant || 'standard');
-        const bpChanged = Boolean(requestedBpId && requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
-        const scryChanged = Boolean(requestedScryfallId && requestedScryfallId !== variantObj.externalIds?.scryfallId);
-        const dotggChanged = Boolean(requestedDotggId && requestedDotggId !== variantObj.externalIds?.dotggId);
-        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged || dotggChanged) {
+        let requestedDotggId = dotggId || externalIds?.dotggId || variantObj.externalIds?.dotggId || null;
+        const requestedFinish = normalizeCanonicalFinish(finish, effectiveGameId);
+        const nextRarity = requestedRarity || variantObj.rarity;
+        const nextFinish = requestedFinish || (requestedRarity && requestedRarity !== variantObj.rarity
+          ? inferFinishFromRarity(nextRarity)
+          : normalizeCanonicalFinish(variantObj.finish, effectiveGameId));
+
+        let rbPricing = null;
+        if (effectiveGameId === 'riftbound') {
+          rbPricing = await resolveRiftboundDotggPricingForConfirm({
+            store,
+            variantObj,
+            code,
+            setCode,
+            dotggId: requestedDotggId,
+            finish: nextFinish || 'Normale',
+            payloadPrice: price
+          });
+          if (rbPricing.dotggId) requestedDotggId = rbPricing.dotggId;
+        }
+
+        preparedEntries.push({
+          variantObj,
+          variantId,
+          effectiveGameId,
+          edition,
+          requestedRarity,
+          nextRarity,
+          requestedFinish,
+          nextFinish,
+          requestedArtVariant,
+          requestedBpId,
+          requestedScryfallId,
+          requestedDotggId,
+          rbPricing,
+          language,
+          deltaQty,
+          roiSignature
+        });
+      }
+
+      // Fase 2: mutazioni atomiche in memoria dopo preparazione completa
+      for (const prep of preparedEntries) {
+        let variantObj = prep.variantObj;
+        let finalVariantId = prep.variantId;
+        const editionChanged = Boolean(prep.edition && prep.edition !== variantObj.edition);
+        const rarityChanged = Boolean(prep.requestedRarity && prep.requestedRarity !== variantObj.rarity);
+        const finishChanged = Boolean(prep.requestedFinish && prep.requestedFinish !== variantObj.finish);
+        const artChanged = prep.requestedArtVariant !== (variantObj.artVariant || 'standard');
+        const bpChanged = Boolean(prep.requestedBpId && prep.requestedBpId !== variantObj.externalIds?.cardtraderBlueprintId);
+        const scryChanged = Boolean(prep.requestedScryfallId && prep.requestedScryfallId !== variantObj.externalIds?.scryfallId);
+        const dotggChanged = Boolean(prep.requestedDotggId && prep.requestedDotggId !== variantObj.externalIds?.dotggId);
+        const rbPriceResolved = Boolean(
+          prep.effectiveGameId === 'riftbound' &&
+          prep.rbPricing &&
+          prep.rbPricing.unitPrice > 0 &&
+          !(Number(variantObj.priceCache?.marketAvgEur || 0) > 0)
+        );
+        if (editionChanged || rarityChanged || finishChanged || artChanged || bpChanged || scryChanged || dotggChanged || rbPriceResolved) {
           const concept = store.data.concepts[variantObj.conceptId] || {};
           const slot = store.data.expansionSlots[variantObj.slotId] || {};
-          const nextRarity = requestedRarity || variantObj.rarity;
-          const nextFinish = requestedFinish || (rarityChanged ? inferFinishFromRarity(nextRarity) : variantObj.finish);
+          const hasRbPrice = Boolean(prep.effectiveGameId === 'riftbound' && prep.rbPricing && prep.rbPricing.unitPrice > 0);
           const up = store.upsertCatalogChain({
             game: variantObj.gameId,
             name: concept.localizedNames?.it || concept.canonicalName,
@@ -3596,17 +3779,19 @@ async function handleScannerRequest(req, res, ctx) {
             expansionCode: slot.setCode,
             collectorNumber: slot.collectorNumber,
             code: variantObj.printedCode,
-            rarity: nextRarity,
-            finish: nextFinish,
-            edition: edition || variantObj.edition,
-            artVariant: requestedArtVariant,
+            rarity: prep.nextRarity,
+            finish: prep.nextFinish,
+            edition: prep.edition || variantObj.edition,
+            artVariant: prep.requestedArtVariant,
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge,
-            blueprintId: requestedBpId,
-            scryfallId: requestedScryfallId,
-            dotggId: requestedDotggId,
-            cmMin: artChanged ? 0 : (variantObj.priceCache?.cmMin || 0),
-            cmTrend: artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0),
+            blueprintId: prep.requestedBpId,
+            scryfallId: prep.requestedScryfallId,
+            dotggId: prep.requestedDotggId,
+            cmMin: hasRbPrice ? prep.rbPricing.unitPrice : (artChanged ? 0 : (variantObj.priceCache?.cmMin || 0)),
+            cmTrend: hasRbPrice ? prep.rbPricing.unitPrice : (artChanged ? 0 : (variantObj.priceCache?.cmTrend || 0)),
+            ...(hasRbPrice ? { cmIsEstimate: prep.rbPricing.isEstimate, marketAvgEur: prep.rbPricing.unitPrice } : {}),
+            ...(hasRbPrice && prep.rbPricing.priceSource ? { priceSource: prep.rbPricing.priceSource } : {}),
             ctMin: artChanged ? 0 : (variantObj.priceCache?.ctMin || 0),
             ctTrend: artChanged ? 0 : (variantObj.priceCache?.ctTrend || 0)
           });
@@ -3616,9 +3801,9 @@ async function handleScannerRequest(req, res, ctx) {
 
         const commitRes = store.addOrUpdateInventory({
           variantId: finalVariantId,
-          language,
-          deltaQty: Number(deltaQty) || 1,
-          roiSignature
+          language: prep.language,
+          deltaQty: Number(prep.deltaQty) || 1,
+          roiSignature: prep.roiSignature
         });
 
         const concept = store.data.concepts[variantObj.conceptId] || {};
@@ -3632,11 +3817,11 @@ async function handleScannerRequest(req, res, ctx) {
             imageUrl: concept.imageUrl,
             imageUrlLarge: concept.imageUrlLarge
           },
-          language,
-          deltaQty: Number(deltaQty) || 1
+          language: prep.language,
+          deltaQty: Number(prep.deltaQty) || 1
         });
 
-        savedCount += Number(deltaQty) || 1;
+        savedCount += Number(prep.deltaQty) || 1;
         results.push({ variantId: finalVariantId, ...commitRes });
       }
 

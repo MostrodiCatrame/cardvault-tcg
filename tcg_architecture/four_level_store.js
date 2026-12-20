@@ -31,6 +31,18 @@ function slugify(str) {
     .replace(/^_+|_+$/g, '') || 'unknown';
 }
 
+function normalizeCanonicalFinish(val, gameId = '') {
+  const s = String(val || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'foil') return 'Foil';
+  if (s === 'etched' || s === 'etched foil' || s === 'foil_etched') return 'Etched Foil';
+  if (s === 'normal' || s === 'normale') return 'Normale';
+  if (s === 'nonfoil' || s === 'non-foil') {
+    return String(gameId || '').trim().toLowerCase() === 'riftbound' ? 'Normale' : 'Non-Foil';
+  }
+  return String(val).trim();
+}
+
 function inferFinishFromRarity(rarity) {
   const r = String(rarity || '').toLowerCase();
   if (r.includes('quarter century')) return 'Quarter Century Foil';
@@ -395,7 +407,7 @@ class FourLevelCatalogStore {
     // 3. CardVariant (with Marketplace Reconciliation Table & TTL Price Cache)
     const rarity = raw.rarity || 'Rare';
     const edition = raw.edition || '1st Edition';
-    const finish = raw.finish || inferFinishFromRarity(rarity);
+    const finish = normalizeCanonicalFinish(raw.finish, gameId) || inferFinishFromRarity(rarity);
     const rawArt = String(raw.artVariant || '').trim().toLowerCase();
     const artVariant = (gameId === 'mtg' || gameId === 'riftbound')
       ? (rawArt && rawArt !== 'normal' ? rawArt : 'standard')
@@ -1372,5 +1384,6 @@ class FourLevelCatalogStore {
 module.exports = {
   FourLevelCatalogStore,
   inferFinishFromRarity,
+  normalizeCanonicalFinish,
   normalizeCanonicalGameId
 };
