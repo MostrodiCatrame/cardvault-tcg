@@ -481,8 +481,16 @@ function findCardByInventoryItem(item, catalog) {
   const codeHasLetterSuffix = hasLetterSuffixId(rawCode);
   const dotggId = String(item.externalIds?.dotggId || '').trim().toUpperCase();
   const artVar = String(item.artVariant || '').trim().toLowerCase();
-  const isStandardExplicit = artVar === 'standard' || artVar === 'normal' || (!artVar && !codeHasLetterSuffix);
-  const wantsAlt = !isStandardExplicit || codeHasLetterSuffix;
+  const itemRarity = normalizeRiftboundRarity(item.rarity).toLowerCase();
+  const isSpecialRarity =
+    itemRarity === 'alternate art' ||
+    itemRarity === 'showcase' ||
+    itemRarity === 'overnumbered' ||
+    itemRarity === 'signed';
+  const wantsAlt =
+    codeHasLetterSuffix ||
+    isSpecialRarity ||
+    (artVar !== '' && artVar !== 'standard' && artVar !== 'normal');
 
   const baseMap = catalog.byExactId?.base || catalog.byId;
   const altMap = catalog.byExactId?.alt || catalog.byId;

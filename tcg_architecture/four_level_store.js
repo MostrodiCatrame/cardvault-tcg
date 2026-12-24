@@ -500,6 +500,21 @@ class FourLevelCatalogStore {
       ...(resolvedCanonicalName ? { en: resolvedCanonicalName } : {})
     };
 
+    const normImg = String(raw.imageUrl || '').replace(/^http:\/\//i, 'https://').trim();
+    const normImgLarge = String(raw.imageUrlLarge || raw.imageUrl || '').replace(/^http:\/\//i, 'https://').trim();
+    const rawArtForConcept = String(raw.artVariant || '').trim().toLowerCase();
+    const isAltPrintForConcept = Boolean(
+      (rawArtForConcept && rawArtForConcept !== 'standard' && rawArtForConcept !== 'normal') ||
+      /-\d+[a-z]+$/i.test(String(raw.code || raw.printedCode || '').trim()) ||
+      /^(alternate art|showcase|overnumbered|signed)$/i.test(String(raw.rarity || '').trim())
+    );
+    const conceptImg = (!existingConcept.imageUrl && !isAltPrintForConcept)
+      ? normImg
+      : (existingConcept.imageUrl || '');
+    const conceptImgLarge = (!existingConcept.imageUrlLarge && !isAltPrintForConcept)
+      ? (normImgLarge || normImg)
+      : (existingConcept.imageUrlLarge || existingConcept.imageUrl || '');
+
     this.data.concepts[conceptId] = {
       conceptId,
       gameId,
@@ -514,8 +529,8 @@ class FourLevelCatalogStore {
       passcode: normalizedPasscode || normalizePasscode(existingConcept.passcode || ''),
       hp: raw.hp !== undefined ? Number(raw.hp) : existingConcept.hp,
       oracleText: raw.desc || raw.oracleText || existingConcept.oracleText || '',
-      imageUrl: String(raw.imageUrl || existingConcept.imageUrl || '').replace(/^http:\/\//i, 'https://'),
-      imageUrlLarge: String(raw.imageUrlLarge || existingConcept.imageUrlLarge || raw.imageUrl || '').replace(/^http:\/\//i, 'https://'),
+      imageUrl: conceptImg,
+      imageUrlLarge: conceptImgLarge,
       legality: existingConcept.legality || 'Unlimited',
       ...((raw.mechanics || existingConcept.mechanics) ? { mechanics: raw.mechanics || existingConcept.mechanics } : {})
     };
@@ -557,6 +572,8 @@ class FourLevelCatalogStore {
       slotOrder: numOrder,
       conceptId,
       isSecret,
+      imageUrl: (!isAltPrintForConcept && normImg) ? normImg : (existingSlot.imageUrl || normImg || ''),
+      imageUrlLarge: (!isAltPrintForConcept && (normImgLarge || normImg)) ? (normImgLarge || normImg) : (existingSlot.imageUrlLarge || normImgLarge || normImg || ''),
       minSlotPriceEur:
         existingSlot.minSlotPriceEur > 0 && candidatePrice > 0
           ? Math.min(existingSlot.minSlotPriceEur, candidatePrice)
@@ -603,6 +620,8 @@ class FourLevelCatalogStore {
       edition,
       artVariant,
       visualHint: mod.describeVariantVisualCues({ rarity, finish, edition }),
+      imageUrl: normImg || existingVar.imageUrl || '',
+      imageUrlLarge: normImgLarge || existingVar.imageUrlLarge || normImg || existingVar.imageUrl || '',
       // Tabella di Riconciliazione ID Esterni Marketplace (Sezione 3)
       externalIds: {
         ...(existingVar.externalIds || {}),
@@ -1180,7 +1199,7 @@ class FourLevelCatalogStore {
         minPriceEur: slot.minSlotPriceEur,
         canonicalName: concept.canonicalName,
         localizedName: concept.localizedNames?.it || concept.canonicalName,
-        imageUrl: concept.imageUrl || concept.imageUrlLarge || '',
+        imageUrl: slot.imageUrl || concept.imageUrl || concept.imageUrlLarge || '',
         variantsCount: slotVariants.length,
         ownedVariantsCount: new Set(ownedList.map((i) => i.variantId)).size,
         rarities: slotVariants.map((v) => v.rarity)
@@ -1348,8 +1367,17 @@ class FourLevelCatalogStore {
           def: concept.def,
           archetype: concept.archetype || '',
           oracleText: concept.oracleText || '',
-          imageUrl: concept.imageUrl || '',
-          imageUrlLarge: concept.imageUrlLarge || concept.imageUrl || '',
+          imageUrl: inv.imageUrl || variant.imageUrl || slot.imageUrl || concept.imageUrl || '',
+          imageUrlLarge:
+            inv.imageUrlLarge ||
+            variant.imageUrlLarge ||
+            slot.imageUrlLarge ||
+            concept.imageUrlLarge ||
+            inv.imageUrl ||
+            variant.imageUrl ||
+            slot.imageUrl ||
+            concept.imageUrl ||
+            '',
           setCode: slot.setCode || '',
           expansion: slot.setName || '',
           collectorNumber: slot.collectorNumber || '',

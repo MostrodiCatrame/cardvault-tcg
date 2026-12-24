@@ -1142,6 +1142,10 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
         result.dotggId = dotggCard.id || null;
         result.dotggCmPrice = Number(dotggCard.cmPrice || 0);
         result.dotggCmFoilPrice = Number(dotggCard.cmFoilPrice || 0);
+        result.dotggTreatment = riftboundDotggService.deriveRiftboundTreatment(
+          dotggCard,
+          dotggCard.id || printedCode
+        );
         if (dotggCard.imageUrl) {
           result.images = {
             imageUrl: dotggCard.imageUrl,
@@ -2184,12 +2188,37 @@ async function handleScannerRequest(req, res, ctx) {
           }
           variant.externalIds = nextExtIds;
 
-          if (gameId === 'riftbound' && concept && concept.conceptId && live.images?.imageUrl) {
-            const nextImg = String(live.images.imageUrl).trim();
-            const nextImgLarge = String(live.images.imageUrlLarge || nextImg).trim();
-            concept.imageUrl = nextImg;
-            concept.imageUrlLarge = nextImgLarge;
-            store._dirty.concepts.add(concept.conceptId);
+          if (gameId === 'riftbound') {
+            const codeHasSuffix = /-\d+[a-z]+$/i.test(String(variant.printedCode || '').trim());
+            const normRar = riftboundDotggService.normalizeRiftboundRarity(variant.rarity || '').toLowerCase();
+            const isSpecialRar =
+              normRar === 'alternate art' ||
+              normRar === 'showcase' ||
+              normRar === 'overnumbered' ||
+              normRar === 'signed';
+            if (codeHasSuffix || isSpecialRar) {
+              const alignedTreatment = riftboundDotggService.deriveRiftboundTreatment(
+                { rarity: variant.rarity },
+                variant.printedCode || ''
+              );
+              const nextAlignedArt =
+                alignedTreatment?.artVariant && alignedTreatment.artVariant !== 'standard'
+                  ? alignedTreatment.artVariant
+                  : (live.dotggTreatment?.artVariant && live.dotggTreatment.artVariant !== 'standard'
+                      ? live.dotggTreatment.artVariant
+                      : 'alternate_art');
+              if (nextAlignedArt && variant.artVariant !== nextAlignedArt) {
+                variant.artVariant = nextAlignedArt;
+              }
+            }
+            if (live.images?.imageUrl) {
+              const nextImg = String(live.images.imageUrl).trim();
+              const nextImgLarge = String(live.images.imageUrlLarge || nextImg).trim();
+              variant.imageUrl = nextImg;
+              variant.imageUrlLarge = nextImgLarge;
+              it.imageUrl = nextImg;
+              it.imageUrlLarge = nextImgLarge;
+            }
           }
 
           it.price = nextMarketAvg;
@@ -2201,8 +2230,8 @@ async function handleScannerRequest(req, res, ctx) {
               name: concept.localizedNames?.it || concept.canonicalName,
               englishName: concept.canonicalName,
               expansion: slot.setName,
-              imageUrl: concept.imageUrl,
-              imageUrlLarge: concept.imageUrlLarge
+              imageUrl: variant.imageUrl || slot.imageUrl || concept.imageUrl || '',
+              imageUrlLarge: variant.imageUrlLarge || slot.imageUrlLarge || concept.imageUrlLarge || ''
             },
             language: it.language || 'Italiano (ITA)',
             deltaQty: 0
@@ -2437,8 +2466,23 @@ async function handleScannerRequest(req, res, ctx) {
         store._dirty.inventory.add(targetInv.inventoryId);
       }
 
-      // 2. Aggiorna artVariant (e miniatura coerente) senza mai impostare priceSource = 'manual'
-      const hasArtChange = artVariant !== undefined && artVariant !== null && String(artVariant).trim() !== '';
+      // 2. Aggiorna artVariant (e miniatura coerente) SOLO se esplicitamente richiesto (mai su sola assegnazione deck o resetManualPrice)
+      const normalizeArtForCmp = (val) => {
+        const s = String(val || '').trim().toLowerCase();
+        if (!s || s === 'normal') return 'standard';
+        if (itemGameId !== 'mtg' && itemGameId !== 'riftbound' && s === 'alt_art') return 'extended';
+        return s;
+      };
+      const hasExplicitArtField =
+        Object.prototype.hasOwnProperty.call(payload || {}, 'artVariant') &&
+        artVariant !== undefined &&
+        artVariant !== null &&
+        String(artVariant).trim() !== '';
+      const isDeckOrResetOnly =
+        (deckAssignments !== undefined || resetManualPrice) &&
+        (!hasExplicitArtField ||
+          normalizeArtForCmp(artVariant) === normalizeArtForCmp(targetVar?.artVariant || 'standard'));
+      const hasArtChange = hasExplicitArtField && !isDeckOrResetOnly;
       const wasManualPrice = targetVar?.priceCache?.priceSource === 'manual';
 
       if (hasArtChange && targetVar) {
@@ -2447,8 +2491,8 @@ async function handleScannerRequest(req, res, ctx) {
           ? (rawArt && rawArt !== 'normal' ? rawArt : 'standard')
           : ((rawArt === 'extended' || rawArt === 'alt_art') ? 'extended' : 'standard');
 
-        let nextImageUrl = concept.imageUrl || '';
-        let nextImageUrlLarge = concept.imageUrlLarge || concept.imageUrl || '';
+        let nextImageUrl = targetVar.imageUrl || slot.imageUrl || concept.imageUrl || '';
+        let nextImageUrlLarge = targetVar.imageUrlLarge || slot.imageUrlLarge || concept.imageUrlLarge || nextImageUrl;
         let resolvedDotggId = targetVar.externalIds?.dotggId || null;
 
         if (itemGameId === 'riftbound') {
@@ -2548,11 +2592,11 @@ async function handleScannerRequest(req, res, ctx) {
         concept = up.concept;
         slot = up.slot;
 
-        if (itemGameId === 'riftbound' && concept && concept.conceptId) {
+        if (itemGameId === 'riftbound' && newVar) {
           if (nextImageUrl) {
-            concept.imageUrl = nextImageUrl;
-            concept.imageUrlLarge = nextImageUrlLarge || nextImageUrl;
-            store._dirty.concepts.add(concept.conceptId);
+            newVar.imageUrl = nextImageUrl;
+            newVar.imageUrlLarge = nextImageUrlLarge || nextImageUrl;
+            store._dirty.variants.add(newVar.variantId);
           }
           if (resolvedDotggId) {
             newVar.externalIds = { ...(newVar.externalIds || {}), dotggId: resolvedDotggId };
@@ -2627,8 +2671,8 @@ async function handleScannerRequest(req, res, ctx) {
             name: concept.localizedNames?.it || concept.canonicalName || '',
             englishName: concept.canonicalName || '',
             expansion: slot.setName || '',
-            imageUrl: concept.imageUrl || '',
-            imageUrlLarge: concept.imageUrlLarge || ''
+            imageUrl: targetVar?.imageUrl || slot.imageUrl || concept.imageUrl || '',
+            imageUrlLarge: targetVar?.imageUrlLarge || slot.imageUrlLarge || concept.imageUrlLarge || ''
           },
           language: targetInv.language || 'Italiano (ITA)',
           deltaQty: 0,
