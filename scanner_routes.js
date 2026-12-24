@@ -2840,8 +2840,32 @@ async function handleScannerRequest(req, res, ctx) {
         return true;
       }
 
-      // 1. Ricerca locale immediata nel 4-level store (0ms)
-      const localResults = searchLocalCatalogStore(store, gameId, q, limit);
+function sortRiftboundPrints(prints) {
+  const parseCode = (code) => {
+    const upper = String(code || '').trim().toUpperCase();
+    const m = /^([A-Z0-9]+)-(\d+)([A-Z]*)$/.exec(upper);
+    if (!m) return { set: upper, num: Number.MAX_SAFE_INTEGER, suffix: '', raw: upper };
+    return { set: m[1], num: parseInt(m[2], 10), suffix: m[3] || '', raw: upper };
+  };
+  return [...prints].sort((a, b) => {
+    const pa = parseCode(a.printedCode || a.code || a.dotggId);
+    const pb = parseCode(b.printedCode || b.code || b.dotggId);
+    if (pa.set !== pb.set) return pa.set.localeCompare(pb.set);
+    if (pa.num !== pb.num) return pa.num - pb.num;
+    if ((pa.suffix === '') !== (pb.suffix === '')) return pa.suffix === '' ? -1 : 1;
+    if (pa.suffix !== pb.suffix) return pa.suffix.localeCompare(pb.suffix);
+    return pa.raw.localeCompare(pb.raw);
+  });
+}
+
+function resolveRiftboundPrintImageUrl(rawImageUrl, printCodeUpper) {
+  const cleanRaw = String(rawImageUrl || '').replace(/^http:\/\//i, 'https://').trim();
+  if (cleanRaw) return cleanRaw;
+  return printCodeUpper ? `https://static.dotgg.gg/riftbound/cards/${printCodeUpper}.webp` : '';
+}
+
+      // 1. Ricerca locale immediata nel 4-level store (0ms) - per Riftbound la fonte primaria è DotGG
+      const localResults = gameId === 'riftbound' ? [] : searchLocalCatalogStore(store, gameId, q, limit);
       const mergedByKey = new Map();
       for (const card of localResults) {
         mergedByKey.set(String(card.englishName || card.name).toLowerCase(), card);
@@ -3047,8 +3071,8 @@ async function handleScannerRequest(req, res, ctx) {
         }
       }
 
-      // 2. Arricchimento esterno per Riftbound (DotGG catalog in cache -> fallback JustTCG -> CardTrader)
-      if (gameId === 'riftbound' && mergedByKey.size < limit) {
+      // 2. Fonte primaria per Riftbound: catalogo DotGG deduplicato per codice fisico uppercase
+      if (gameId === 'riftbound') {
         try {
           const catalog = await riftboundDotggService.getCatalog();
           const qLower = q.toLowerCase();
@@ -3064,18 +3088,23 @@ async function handleScannerRequest(req, res, ctx) {
             }
           }
           if (dotggHits.length > 0) {
-            sourceUsed = localResults.length > 0 ? 'local+dotgg' : 'dotgg';
-            for (const c of dotggHits.slice(0, limit * 2)) {
-              const idParts = String(c.id || '').split('-');
+            sourceUsed = 'dotgg';
+            const seenCodesGlobal = new Set();
+            for (const c of dotggHits) {
+              const printCodeUpper = String(c.id || '').trim().toUpperCase();
+              if (!printCodeUpper || seenCodesGlobal.has(printCodeUpper)) continue;
+              seenCodesGlobal.add(printCodeUpper);
+
+              const idParts = printCodeUpper.split('-');
               const sCode = String(idParts[0] || '').toUpperCase();
               const colNum = String(idParts.slice(1).join('-') || '').toUpperCase();
               const finishes = riftboundDotggService.deriveRiftboundFinishes(c);
               const treatment = riftboundDotggService.deriveRiftboundTreatment(c, colNum);
               const normP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Normale');
               const foilP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Foil');
-              const imgHttps = String(c.imageUrl || '').replace(/^http:\/\//i, 'https://');
+              const imgHttps = resolveRiftboundPrintImageUrl(c.imageUrl, printCodeUpper);
               const printObj = {
-                printKey: `dotgg__${c.id}`,
+                printKey: `dotgg__${printCodeUpper}`,
                 gameId: 'riftbound',
                 dotggId: c.id,
                 cardName: c.name,
@@ -3083,7 +3112,7 @@ async function handleScannerRequest(req, res, ctx) {
                 setCode: sCode,
                 setName: c.setName || sCode,
                 collectorNumber: colNum,
-                printedCode: c.id,
+                printedCode: printCodeUpper,
                 printedTotal: null,
                 rarity: c.rarity || 'Common',
                 finishes,
@@ -3104,8 +3133,9 @@ async function handleScannerRequest(req, res, ctx) {
               };
               const groupKey = String(c.name || '').toLowerCase();
               if (!mergedByKey.has(groupKey)) {
+                if (mergedByKey.size >= limit) continue;
                 mergedByKey.set(groupKey, {
-                  id: `dotgg__${c.id}`,
+                  id: `dotgg__${printCodeUpper}`,
                   dotggId: c.id,
                   gameId: 'riftbound',
                   name: c.name,
@@ -3130,20 +3160,50 @@ async function handleScannerRequest(req, res, ctx) {
                 });
               } else {
                 const existing = mergedByKey.get(groupKey);
-                const existingCodes = new Set((existing.prints || []).map((p) => p.printedCode));
-                if (!existingCodes.has(printObj.printedCode)) {
-                  existing.prints.push(printObj);
-                }
+                existing.prints.push(printObj);
               }
-              if (mergedByKey.size >= limit) break;
+            }
+            for (const entry of mergedByKey.values()) {
+              entry.prints = sortRiftboundPrints(entry.prints || []);
+              if (entry.prints[0]?.imageUrl) {
+                entry.imageUrl = entry.prints[0].imageUrl;
+                entry.imageUrlLarge = entry.prints[0].imageUrlLarge || entry.prints[0].imageUrl;
+              }
             }
           }
         } catch (err) {
           warning = `DotGG Riftbound non disponibile (${err.message})`;
         }
+
+        // Fallback locale deduplicato solo se DotGG non ha prodotto risultati
+        if (mergedByKey.size === 0) {
+          const fallbackLocal = searchLocalCatalogStore(store, gameId, q, limit);
+          if (fallbackLocal.length > 0) {
+            sourceUsed = 'local_store';
+            for (const card of fallbackLocal) {
+              const dedupMap = new Map();
+              for (const p of card.prints || []) {
+                const codeUpper = String(p.printedCode || `${p.setCode || ''}-${p.collectorNumber || ''}`).trim().toUpperCase();
+                if (!codeUpper || dedupMap.has(codeUpper)) continue;
+                const img = resolveRiftboundPrintImageUrl(null, codeUpper);
+                dedupMap.set(codeUpper, {
+                  ...p,
+                  printedCode: codeUpper,
+                  imageUrl: img,
+                  imageUrlLarge: img
+                });
+              }
+              const sortedPrints = sortRiftboundPrints(Array.from(dedupMap.values()));
+              mergedByKey.set(String(card.englishName || card.name).toLowerCase(), {
+                ...card,
+                prints: sortedPrints
+              });
+            }
+          }
+        }
       }
 
-      if (gameId === 'riftbound' && mergedByKey.size < limit) {
+      if (gameId === 'riftbound' && mergedByKey.size === 0) {
         let fetchedExternal = false;
         try {
           const jt = await searchJustTcgCatalog(ctx, gameId, q, limit);
@@ -3224,8 +3284,11 @@ async function handleScannerRequest(req, res, ctx) {
       const qNorm = riftboundDotggService.normalizeRiftboundName(q);
       const results = [];
 
+      const seenDotggCodes = new Set();
       for (const c of catalog.cards || []) {
-        const idParts = String(c.id || '').split('-');
+        const printCodeUpper = String(c.id || '').trim().toUpperCase();
+        if (!printCodeUpper || seenDotggCodes.has(printCodeUpper)) continue;
+        const idParts = printCodeUpper.split('-');
         const sCode = String(idParts[0] || '').toUpperCase();
         if (setFilter && sCode !== setFilter) continue;
         if (q) {
@@ -3234,16 +3297,17 @@ async function handleScannerRequest(req, res, ctx) {
           const matchesSet = (c.setName || '').toLowerCase().includes(qLower);
           if (!matchesId && !matchesName && !matchesSet) continue;
         }
+        seenDotggCodes.add(printCodeUpper);
         const colNum = String(idParts.slice(1).join('-') || '').toUpperCase();
         const finishes = riftboundDotggService.deriveRiftboundFinishes(c);
         const treatment = riftboundDotggService.deriveRiftboundTreatment(c, colNum);
         const normP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Normale');
         const foilP = riftboundDotggService.extractRiftboundPriceByFinish(c, 'Foil');
-        const imgHttps = String(c.imageUrl || '').replace(/^http:\/\//i, 'https://');
+        const imgHttps = resolveRiftboundPrintImageUrl(c.imageUrl, printCodeUpper);
         results.push({
           dotggId: c.id,
-          id: c.id,
-          code: c.id,
+          id: printCodeUpper,
+          code: printCodeUpper,
           name: c.name,
           englishName: c.name,
           setCode: sCode,
@@ -3268,12 +3332,13 @@ async function handleScannerRequest(req, res, ctx) {
         if (results.length >= limit) break;
       }
 
+      const sortedResults = sortRiftboundPrints(results);
       sendJson(res, 200, {
         success: true,
         gameId: 'riftbound',
         query: q,
-        results,
-        total: results.length
+        results: sortedResults,
+        total: sortedResults.length
       });
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
