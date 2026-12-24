@@ -1143,7 +1143,10 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
         result.dotggCmPrice = Number(dotggCard.cmPrice || 0);
         result.dotggCmFoilPrice = Number(dotggCard.cmFoilPrice || 0);
         if (dotggCard.imageUrl) {
-          result.images = { imageUrl: dotggCard.imageUrl, imageUrlLarge: dotggCard.imageUrl };
+          result.images = {
+            imageUrl: dotggCard.imageUrl,
+            imageUrlLarge: dotggCard.imageUrlLarge || dotggCard.imageUrl
+          };
         }
         if (rbPrice.unitPrice > 0) {
           result.cmTrend = rbPrice.unitPrice;
@@ -2184,18 +2187,9 @@ async function handleScannerRequest(req, res, ctx) {
           if (gameId === 'riftbound' && concept && concept.conceptId && live.images?.imageUrl) {
             const nextImg = String(live.images.imageUrl).trim();
             const nextImgLarge = String(live.images.imageUrlLarge || nextImg).trim();
-            let conceptDirty = false;
-            if (nextImg && concept.imageUrl !== nextImg) {
-              concept.imageUrl = nextImg;
-              conceptDirty = true;
-            }
-            if (nextImgLarge && concept.imageUrlLarge !== nextImgLarge) {
-              concept.imageUrlLarge = nextImgLarge;
-              conceptDirty = true;
-            }
-            if (conceptDirty) {
-              store._dirty.concepts.add(concept.conceptId);
-            }
+            concept.imageUrl = nextImg;
+            concept.imageUrlLarge = nextImgLarge;
+            store._dirty.concepts.add(concept.conceptId);
           }
 
           it.price = nextMarketAvg;
@@ -2391,7 +2385,7 @@ async function handleScannerRequest(req, res, ctx) {
   }
 
   // 2a-ter. Aggiornamento rapido variante / assegnazione deck / reset prezzo manuale
-  if (urlPath === '/api/arch/inventory/update-card' && req.method === 'PATCH') {
+  if (urlPath === '/api/arch/inventory/update-card' && (req.method === 'PATCH' || req.method === 'POST')) {
     if (!checkWriteAuth()) {
       sendJson(res, 401, {
         success: false,
@@ -2477,7 +2471,7 @@ async function handleScannerRequest(req, res, ctx) {
             if (dotggCard) {
               if (dotggCard.imageUrl) {
                 nextImageUrl = dotggCard.imageUrl;
-                nextImageUrlLarge = dotggCard.imageUrl;
+                nextImageUrlLarge = dotggCard.imageUrlLarge || dotggCard.imageUrl;
               }
               if (dotggCard.id) resolvedDotggId = dotggCard.id;
             }
@@ -2553,6 +2547,18 @@ async function handleScannerRequest(req, res, ctx) {
         const newVar = up.variant;
         concept = up.concept;
         slot = up.slot;
+
+        if (itemGameId === 'riftbound' && concept && concept.conceptId) {
+          if (nextImageUrl) {
+            concept.imageUrl = nextImageUrl;
+            concept.imageUrlLarge = nextImageUrlLarge || nextImageUrl;
+            store._dirty.concepts.add(concept.conceptId);
+          }
+          if (resolvedDotggId) {
+            newVar.externalIds = { ...(newVar.externalIds || {}), dotggId: resolvedDotggId };
+            store._dirty.variants.add(newVar.variantId);
+          }
+        }
 
         // Se cambia solo la variante su una carta con priceSource === 'manual', rimuovi manual
         if ((resetManualPrice || wasManualPrice) && newVar.priceCache?.priceSource === 'manual') {

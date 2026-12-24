@@ -246,6 +246,7 @@ function normalizeRiftboundCard(raw) {
     setName: String(raw.set_name || '').trim(),
     rarity: normalizeRiftboundRarity(raw.rarity) || String(raw.rarity || '').trim(),
     imageUrl: String(raw.image || '').trim(),
+    imageUrlLarge: String(raw.image || '').trim(),
     imageBackUrl: String(raw.image_back || '').trim(),
     hasBack: raw.hasback === '1' || raw.hasback === 1 || raw.hasback === true,
     promo: raw.promo === '1' || raw.promo === 1 || raw.promo === true,
@@ -367,14 +368,21 @@ async function getCatalog() {
   const [sets, rawCards] = await Promise.all([getSets(), getRawCards()]);
   const cards = [];
   const byId = new Map();
+  const byExactId = { base: new Map(), alt: new Map() };
   const byNormalizedName = new Map();
   const legends = [];
 
   for (const raw of rawCards) {
     const card = normalizeRiftboundCard(raw);
     if (!card || !card.id) continue;
+    const upperId = card.id.toUpperCase();
     cards.push(card);
-    byId.set(card.id.toUpperCase(), card);
+    byId.set(upperId, card);
+    if (isAltPrint(card)) {
+      byExactId.alt.set(upperId, card);
+    } else {
+      byExactId.base.set(upperId, card);
+    }
     if (card.normalizedName) {
       if (!byNormalizedName.has(card.normalizedName)) {
         byNormalizedName.set(card.normalizedName, []);
@@ -386,41 +394,68 @@ async function getCatalog() {
     }
   }
 
-  const value = { sets, cards, byId, byNormalizedName, legends };
+  const value = { sets, cards, byId, byExactId, byNormalizedName, legends };
   if (cards.length > 0) {
     memCache.catalog = { value, expiresAt: now + TTL_CATALOG_MS };
   }
   return value;
 }
 
-function isRiftboundAltPrinting(card) {
+function hasLetterSuffixId(rawId) {
+  const idStr = String(rawId || '').trim().toUpperCase();
+  if (!idStr) return false;
+  const numPart = idStr.includes('-') ? idStr.split('-').slice(1).join('-') : idStr;
+  return /\d+[A-Z]+$/i.test(numPart);
+}
+
+function isAltPrint(card) {
   if (!card || typeof card !== 'object') return false;
+  if (hasLetterSuffixId(card.id) || hasLetterSuffixId(card.collectorNumber)) {
+    return true;
+  }
   const rar = normalizeRiftboundRarity(card.rarity).toLowerCase();
-  if (
+  return (
     rar === 'alternate art' ||
     rar === 'overnumbered' ||
     rar === 'showcase' ||
     rar === 'signed' ||
-    card.promo
-  ) {
-    return true;
+    Boolean(card.promo)
+  );
+}
+
+const isRiftboundAltPrinting = isAltPrint;
+
+function withResolvedRiftboundImages(card, { forceBaseId = null } = {}) {
+  if (!card) return null;
+  let img = String(card.imageUrl || '').trim();
+  if (forceBaseId) {
+    const cleanBase = String(forceBaseId).trim().toUpperCase().replace(/^([A-Z0-9]+-\d+)[A-Z]+$/i, '$1');
+    if (cleanBase) {
+      if (!img || new RegExp(`/${cleanBase}[A-Z]+\\.webp`, 'i').test(img)) {
+        img = `https://static.dotgg.gg/riftbound/cards/${cleanBase}.webp`;
+      }
+    }
   }
-  const idStr = String(card.id || '').trim().toUpperCase();
-  const numPart = idStr.includes('-') ? idStr.split('-').slice(1).join('-') : idStr;
-  return /\d+[A-Z]+$/i.test(numPart);
+  return {
+    ...card,
+    imageUrl: img,
+    imageUrlLarge: img
+  };
 }
 
 function isCardCoherentWithItemVariant(card, item) {
   if (!card || !item) return true;
   const targetArt = String(item.artVariant || '').trim().toLowerCase();
   const targetRar = normalizeRiftboundRarity(item.rarity).toLowerCase();
+  const rawCode = String(item.code || item.printedCode || item.id || '').trim().toUpperCase();
   const wantsAlt =
     (targetArt && targetArt !== 'standard' && targetArt !== 'normal') ||
+    hasLetterSuffixId(rawCode) ||
     targetRar === 'alternate art' ||
     targetRar === 'overnumbered' ||
     targetRar === 'showcase' ||
     targetRar === 'signed';
-  const cardIsAlt = isRiftboundAltPrinting(card);
+  const cardIsAlt = isAltPrint(card);
   if (!wantsAlt) {
     return !cardIsAlt;
   }
@@ -437,62 +472,83 @@ function isCardCoherentWithItemVariant(card, item) {
 
 /**
  * Matches a local inventory item to a DotGG card.
- * Priority 1: exact match by dotggId / code (distinguishing e.g. RAD-020 vs RAD-020A).
- * Priority 2: normalizedName match filtered by coherence with artVariant / rarity.
+ * Strictly separates base prints (e.g. RAD-137) from alt prints (e.g. RAD-137A).
  */
 function findCardByInventoryItem(item, catalog) {
   if (!item || !catalog) return null;
-  const itemCode = String(item.code || item.printedCode || item.id || '').trim().toUpperCase();
+  const rawCode = String(item.code || item.printedCode || item.id || '').trim().toUpperCase();
+  const baseCode = rawCode.replace(/^([A-Z0-9]+-\d+)[A-Z]+$/i, '$1');
+  const codeHasLetterSuffix = hasLetterSuffixId(rawCode);
   const dotggId = String(item.externalIds?.dotggId || '').trim().toUpperCase();
-  const hasExplicitVariant = Boolean(item.artVariant || item.rarity);
+  const artVar = String(item.artVariant || '').trim().toLowerCase();
+  const isStandardExplicit = artVar === 'standard' || artVar === 'normal' || (!artVar && !codeHasLetterSuffix);
+  const wantsAlt = !isStandardExplicit || codeHasLetterSuffix;
 
-  // Priority 1a: exact code match in catalog.byId (e.g. RAD-020 vs RAD-020A)
-  if (itemCode && catalog.byId.has(itemCode)) {
-    const codeHit = catalog.byId.get(itemCode);
-    if (!hasExplicitVariant || isCardCoherentWithItemVariant(codeHit, item)) {
-      return codeHit;
+  const baseMap = catalog.byExactId?.base || catalog.byId;
+  const altMap = catalog.byExactId?.alt || catalog.byId;
+
+  if (!wantsAlt) {
+    // 1a. Exact base code match with isAltPrint === false
+    if (baseCode && baseMap.has(baseCode)) {
+      const hit = baseMap.get(baseCode);
+      if (!isAltPrint(hit)) return withResolvedRiftboundImages(hit, { forceBaseId: baseCode });
+    }
+    // 1b. dotggId in baseMap
+    if (dotggId && baseMap.has(dotggId)) {
+      const hit = baseMap.get(dotggId);
+      if (!isAltPrint(hit)) return withResolvedRiftboundImages(hit, { forceBaseId: hit.id });
+    }
+  } else {
+    // 1c. Alt print requested or code ends with letter suffix (e.g. RAD-137A)
+    if (rawCode && codeHasLetterSuffix && altMap.has(rawCode)) {
+      return withResolvedRiftboundImages(altMap.get(rawCode));
+    }
+    if (baseCode && altMap.has(`${baseCode}A`)) {
+      const hit = altMap.get(`${baseCode}A`);
+      if (isCardCoherentWithItemVariant(hit, item)) {
+        return withResolvedRiftboundImages(hit);
+      }
+    }
+    if (dotggId && altMap.has(dotggId)) {
+      const hit = altMap.get(dotggId);
+      if (isCardCoherentWithItemVariant(hit, item)) {
+        return withResolvedRiftboundImages(hit);
+      }
     }
   }
 
-  // Priority 1b: externalIds.dotggId if coherent with artVariant/rarity
-  if (dotggId && catalog.byId.has(dotggId)) {
-    const dotggHit = catalog.byId.get(dotggId);
-    if (!hasExplicitVariant || isCardCoherentWithItemVariant(dotggHit, item)) {
-      return dotggHit;
-    }
-  }
-
-  // Priority 2: normalizedName across all printings, filtered by artVariant / rarity coherence
-  const setPrefix = String(item.setCode || (itemCode.includes('-') ? itemCode.split('-')[0] : '') || '').trim().toUpperCase();
+  // Priority 2: normalizedName across all printings, strictly filtered by isAltPrint
+  const setPrefix = String(item.setCode || (rawCode.includes('-') ? rawCode.split('-')[0] : '') || '').trim().toUpperCase();
   const candidateNames = [item.englishName, item.canonicalName, item.name].filter(Boolean);
   for (const nm of candidateNames) {
     const norm = normalizeRiftboundName(nm);
     if (norm && catalog.byNormalizedName.has(norm)) {
-      const list = catalog.byNormalizedName.get(norm);
-      if (list.length === 1) return list[0];
-
-      let pool = list;
+      let pool = catalog.byNormalizedName.get(norm);
       if (setPrefix) {
         const inSet = pool.filter((c) => String(c.id || '').toUpperCase().startsWith(`${setPrefix}-`));
         if (inSet.length > 0) pool = inSet;
       }
 
-      if (itemCode) {
-        const exact = pool.find((c) => c.id.toUpperCase() === itemCode);
-        if (exact && (!hasExplicitVariant || isCardCoherentWithItemVariant(exact, item))) {
-          return exact;
+      if (!wantsAlt) {
+        const baseMatches = pool.filter((c) => !isAltPrint(c));
+        if (baseMatches.length > 0) {
+          const exactBase = baseCode ? baseMatches.find((c) => c.id.toUpperCase() === baseCode) : null;
+          const chosen = exactBase || baseMatches[0];
+          return withResolvedRiftboundImages(chosen, { forceBaseId: baseCode || chosen.id });
+        }
+      } else {
+        const altMatches = pool.filter((c) => isAltPrint(c));
+        if (altMatches.length > 0) {
+          const coherent = altMatches.filter((c) => isCardCoherentWithItemVariant(c, item));
+          return withResolvedRiftboundImages(coherent[0] || altMatches[0]);
         }
       }
-
-      const coherent = pool.filter((c) => isCardCoherentWithItemVariant(c, item));
-      if (coherent.length > 0) return coherent[0];
-
-      return pool[0];
     }
   }
 
-  if (itemCode && catalog.byId.has(itemCode)) {
-    return catalog.byId.get(itemCode);
+  if (!wantsAlt && baseCode && catalog.byId.has(baseCode)) {
+    const hit = catalog.byId.get(baseCode);
+    if (!isAltPrint(hit)) return withResolvedRiftboundImages(hit, { forceBaseId: baseCode });
   }
   return null;
 }
