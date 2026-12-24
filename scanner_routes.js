@@ -1129,6 +1129,9 @@ async function fetchLivePriceForVariant(ctx, { gameId, concept, slot, variant, l
           canonicalName: engName,
           code: printedCode,
           printedCode,
+          setCode: slot?.setCode || '',
+          rarity: variant?.rarity || '',
+          artVariant: variant?.artVariant || '',
           externalIds: variant?.externalIds || {}
         },
         catalog
@@ -1220,6 +1223,113 @@ async function handleScannerRequest(req, res, ctx) {
         totalValueEur: Number(totalGlobalValueEur.toFixed(2)),
         totalCopies: totalGlobalCopies,
         distinctVariants: allInv.length
+      }
+    });
+    return true;
+  }
+
+  // 1b. Dashboard Globale + Movers + Storico Min/Max
+  if (urlPath === '/api/arch/dashboard' && req.method === 'GET') {
+    const allInv = store.getEnrichedInventory(null);
+    const knownGames = ['yugioh', 'mtg', 'pokemon', 'riftbound'];
+    const byGameMap = new Map();
+    for (const g of knownGames) {
+      byGameMap.set(g, {
+        gameId: g,
+        totalValueEur: 0,
+        totalCopies: 0,
+        totalVariants: 0,
+        deltaEur: 0
+      });
+    }
+
+    let totalValueEur = 0;
+    let totalCopies = 0;
+    let totalVariants = 0;
+    let lastScanMs = store.data.lastScheduledPriceScanAt ? Date.parse(store.data.lastScheduledPriceScanAt) || 0 : 0;
+
+    const seenMoversVariants = new Set();
+    const gainers = [];
+    const losers = [];
+
+    for (const it of allInv) {
+      const g = normalizeCanonicalGameId(it.gameId || 'yugioh');
+      if (!byGameMap.has(g)) {
+        byGameMap.set(g, {
+          gameId: g,
+          totalValueEur: 0,
+          totalCopies: 0,
+          totalVariants: 0,
+          deltaEur: 0
+        });
+      }
+      const gStats = byGameMap.get(g);
+      const qty = Math.max(0, Number(it.quantity) || 0);
+      const unitPrice = getEffectiveItemUnitPrice(it);
+      const lineValue = unitPrice * qty;
+      const stats = it.priceStats || {};
+      const itemDeltaEur = Number(stats.lastDeltaEur) || 0;
+
+      gStats.totalValueEur += lineValue;
+      gStats.totalCopies += qty;
+      gStats.totalVariants += 1;
+      gStats.deltaEur += itemDeltaEur * qty;
+
+      totalValueEur += lineValue;
+      totalCopies += qty;
+      totalVariants += 1;
+
+      const scanTs = Date.parse(stats.lastScannedAt || it.prices?.updatedAt || '') || 0;
+      if (scanTs > lastScanMs) lastScanMs = scanTs;
+
+      if (it.variantId && !seenMoversVariants.has(it.variantId) && itemDeltaEur !== 0) {
+        seenMoversVariants.add(it.variantId);
+        const moverEntry = {
+          inventoryId: it.inventoryId,
+          gameId: g,
+          name: it.name || it.englishName || 'Carta',
+          code: it.code || '',
+          rarity: it.rarity || '',
+          imageUrl: it.imageUrl || '',
+          currentPrice: Number(unitPrice.toFixed(2)),
+          previousPrice: Number(stats.previousEur || 0),
+          lastDeltaEur: Number(itemDeltaEur.toFixed(2)),
+          lastDeltaPct: Number(stats.lastDeltaPct || 0),
+          minEur: Number(stats.minEur || unitPrice || 0),
+          maxEur: Number(stats.maxEur || unitPrice || 0)
+        };
+        if (itemDeltaEur > 0) gainers.push(moverEntry);
+        else losers.push(moverEntry);
+      }
+    }
+
+    const sortMovers = (a, b) =>
+      Math.abs(b.lastDeltaPct) - Math.abs(a.lastDeltaPct) ||
+      Math.abs(b.lastDeltaEur) - Math.abs(a.lastDeltaEur);
+
+    gainers.sort(sortMovers);
+    losers.sort(sortMovers);
+
+    const byGame = Array.from(byGameMap.values()).map((g) => ({
+      gameId: g.gameId,
+      totalValueEur: Number(g.totalValueEur.toFixed(2)),
+      totalCopies: g.totalCopies,
+      totalVariants: g.totalVariants,
+      deltaEur: Number(g.deltaEur.toFixed(2))
+    }));
+
+    sendJson(res, 200, {
+      success: true,
+      global: {
+        totalValueEur: Number(totalValueEur.toFixed(2)),
+        totalCopies,
+        totalVariants,
+        lastPriceScanAt: lastScanMs > 0 ? new Date(lastScanMs).toISOString() : null
+      },
+      byGame,
+      movers: {
+        gainers: gainers.slice(0, 6),
+        losers: losers.slice(0, 6)
       }
     });
     return true;
@@ -1735,353 +1845,236 @@ async function handleScannerRequest(req, res, ctx) {
     return true;
   }
 
-  // 2a. Refresh reale quotazioni prezzi per il compartimento attivo (batching + rate-limit sicuro per Render Free)
-  if (urlPath === '/api/arch/inventory/refresh-prices' && req.method === 'POST') {
-    try {
-      const payload = await readJsonBody(req).catch(() => ({}));
-      const gameId = normalizeCanonicalGameId(payload.gameId || parsedUrl.searchParams.get('gameId') || 'yugioh');
-      const batchLimit = Math.min(25, Math.max(1, parseInt(payload.limit, 10) || 15));
-      const force = Boolean(payload.force);
-      const queryStr = String(payload.query || '').trim().toLowerCase();
-      const targetCodes = Array.isArray(payload.codes)
-        ? new Set(payload.codes.map(c => String(c || '').trim().toUpperCase()).filter(Boolean))
-        : null;
-      const hasOffset = payload.offset !== undefined && payload.offset !== null && payload.offset !== '';
-      const offset = hasOffset ? Math.max(0, parseInt(payload.offset, 10) || 0) : 0;
-      const deadlineMs = Date.now() + 18000;
+  // Helper condiviso per refresh prezzi (usato da refresh-prices e scheduled-price-scan)
+  const runPriceRefreshForGame = async ({
+    gameId,
+    limit = 15,
+    force = false,
+    queryStr = '',
+    targetCodes = null,
+    offset = 0,
+    hasOffset = false,
+    budgetMs = 18000,
+    skipSave = false
+  }) => {
+    const deadlineMs = Date.now() + budgetMs;
+    const invItems = store.getEnrichedInventory(gameId);
+    const isManualProtected = (it, variant) =>
+      it?.priceSource === 'manual' ||
+      it?.prices?.priceSource === 'manual' ||
+      variant?.priceCache?.priceSource === 'manual';
 
-      const invItems = store.getEnrichedInventory(gameId);
-      const isManualProtected = (it, variant) =>
-        it?.priceSource === 'manual' ||
-        it?.prices?.priceSource === 'manual' ||
-        variant?.priceCache?.priceSource === 'manual';
-
-      const matchesFilter = (it, variant) => {
-        const concept = store.data.concepts[variant.conceptId] || {};
-        const slot = store.data.expansionSlots[variant.slotId] || {};
-        const vCode = String(variant.printedCode || '').trim().toUpperCase();
-        if (targetCodes && targetCodes.size > 0 && !targetCodes.has(vCode)) {
+    const matchesFilter = (it, variant) => {
+      const concept = store.data.concepts[variant.conceptId] || {};
+      const slot = store.data.expansionSlots[variant.slotId] || {};
+      const vCode = String(variant.printedCode || '').trim().toUpperCase();
+      if (targetCodes && targetCodes.size > 0 && !targetCodes.has(vCode)) {
+        return false;
+      }
+      if (queryStr) {
+        const haystacks = [
+          vCode,
+          String(slot.setCode || ''),
+          String(concept.localizedNames?.it || it.name || ''),
+          String(concept.canonicalName || it.englishName || '')
+        ].map((s) => s.toLowerCase());
+        if (!haystacks.some((h) => h.includes(queryStr))) {
           return false;
         }
-        if (queryStr) {
-          const haystacks = [
-            vCode,
-            String(slot.setCode || ''),
-            String(concept.localizedNames?.it || it.name || ''),
-            String(concept.canonicalName || it.englishName || '')
-          ].map(s => s.toLowerCase());
-          if (!haystacks.some(h => h.includes(queryStr))) {
-            return false;
-          }
-        }
-        return true;
-      };
-
-      const seenVariants = new Set();
-      const candidates = [];
-      const allNonManual = [];
-      let skippedManual = 0;
-
-      for (const it of invItems) {
-        if (!it.variantId || seenVariants.has(it.variantId)) continue;
-        seenVariants.add(it.variantId);
-        const variant = store.data.variants[it.variantId];
-        if (!variant) continue;
-        if (!matchesFilter(it, variant)) continue;
-        if (isManualProtected(it, variant)) {
-          skippedManual++;
-          continue;
-        }
-        const expired = !variant.priceCache?.ttlExpiresAt || variant.priceCache.ttlExpiresAt <= Date.now();
-        const staleVersion = (Number(variant.priceCache?.pricingVersion) || 1) < PRICING_LOGIC_VERSION;
-        const hasNoPrice = getEffectiveItemUnitPrice(it) <= 0;
-        const entry = { it, variant, staleVersion };
-        allNonManual.push(entry);
-        if (force || staleVersion || expired || hasNoPrice) {
-          candidates.push(entry);
-        }
       }
+      return true;
+    };
 
-      const pool = candidates.length > 0 ? candidates : allNonManual;
-      if (!hasOffset) {
-        pool.sort((a, b) => {
-          const verA = Number(a.variant.priceCache?.pricingVersion) || 0;
-          const verB = Number(b.variant.priceCache?.pricingVersion) || 0;
-          if (verA !== verB) return verA - verB;
-          const tsA = Date.parse(a.variant.priceCache?.updatedAt || '') || 0;
-          const tsB = Date.parse(b.variant.priceCache?.updatedAt || '') || 0;
-          return tsA - tsB;
-        });
+    const seenVariants = new Set();
+    const candidates = [];
+    const allNonManual = [];
+    let skippedManual = 0;
+
+    for (const it of invItems) {
+      if (!it.variantId || seenVariants.has(it.variantId)) continue;
+      seenVariants.add(it.variantId);
+      const variant = store.data.variants[it.variantId];
+      if (!variant) continue;
+      if (!matchesFilter(it, variant)) continue;
+      if (isManualProtected(it, variant)) {
+        skippedManual++;
+        continue;
       }
-
-      const toProcess = pool.slice(offset, offset + batchLimit);
-
-      let updatedCount = 0;
-      let failedCount = 0;
-      let processed = 0;
-      let stoppedByBudget = false;
-      const processedCodes = [];
-      const legacyToSync = [];
-      const traceFailures = [];
-
-      let mtgBatchById = null;
-      let mtgBatchBySetCol = null;
-      let mtgBatchByName = null;
-      if (gameId === 'mtg' && toProcess.length > 0) {
-        const batchDescriptors = toProcess.map(({ variant }) => {
-          const concept = store.data.concepts[variant.conceptId] || {};
-          const slot = store.data.expansionSlots[variant.slotId] || {};
-          const normCol = normalizeMtgCollectorNumber(slot.collectorNumber || '');
-          return {
-            scryfallId: variant.externalIds?.scryfallId || null,
-            set: slot.setCode || '',
-            collector_number: normCol.normalized || slot.collectorNumber || '',
-            name: concept.canonicalName || concept.localizedNames?.it || ''
-          };
-        });
-        const collRes = await fetchScryfallCollection(batchDescriptors);
-        mtgBatchById = new Map();
-        mtgBatchBySetCol = new Map();
-        mtgBatchByName = new Map();
-        for (const sc of collRes.data || []) {
-          if (sc.id) mtgBatchById.set(String(sc.id).toLowerCase(), sc);
-          if (sc.set && sc.collector_number) {
-            mtgBatchBySetCol.set(`${String(sc.set).toLowerCase()}|${String(sc.collector_number).toLowerCase()}`, sc);
-          }
-          if (sc.name) mtgBatchByName.set(String(sc.name).toLowerCase(), sc);
-        }
+      const expired = !variant.priceCache?.ttlExpiresAt || variant.priceCache.ttlExpiresAt <= Date.now();
+      const staleVersion = (Number(variant.priceCache?.pricingVersion) || 1) < PRICING_LOGIC_VERSION;
+      const hasNoPrice = getEffectiveItemUnitPrice(it) <= 0;
+      const entry = { it, variant, staleVersion };
+      allNonManual.push(entry);
+      if (force || staleVersion || expired || hasNoPrice) {
+        candidates.push(entry);
       }
+    }
 
-      for (const { it, variant, staleVersion } of toProcess) {
-        if (Date.now() > deadlineMs) {
-          stoppedByBudget = true;
-          break;
-        }
-        if (isManualProtected(it, variant)) {
-          skippedManual++;
-          continue;
-        }
-        processed++;
-        processedCodes.push(variant.printedCode || '');
+    const pool = candidates.length > 0 ? candidates : allNonManual;
+    if (!hasOffset) {
+      pool.sort((a, b) => {
+        const verA = Number(a.variant.priceCache?.pricingVersion) || 0;
+        const verB = Number(b.variant.priceCache?.pricingVersion) || 0;
+        if (verA !== verB) return verA - verB;
+        const tsA = Date.parse(a.variant.priceCache?.updatedAt || '') || 0;
+        const tsB = Date.parse(b.variant.priceCache?.updatedAt || '') || 0;
+        return tsA - tsB;
+      });
+    }
+
+    const toProcess = pool.slice(offset, offset + limit);
+
+    let updatedCount = 0;
+    let failedCount = 0;
+    let processed = 0;
+    let stoppedByBudget = false;
+    const processedCodes = [];
+    const legacyToSync = [];
+    const traceFailures = [];
+
+    let mtgBatchById = null;
+    let mtgBatchBySetCol = null;
+    let mtgBatchByName = null;
+    if (gameId === 'mtg' && toProcess.length > 0) {
+      const batchDescriptors = toProcess.map(({ variant }) => {
         const concept = store.data.concepts[variant.conceptId] || {};
         const slot = store.data.expansionSlots[variant.slotId] || {};
-        const isResetMode = force || staleVersion;
-
-        if (gameId === 'mtg') {
-          try {
-            const scryId = String(variant.externalIds?.scryfallId || '').trim().toLowerCase();
-            const setLower = String(slot.setCode || '').trim().toLowerCase();
-            const normCol = normalizeMtgCollectorNumber(slot.collectorNumber || '');
-            const rawColLower = String(slot.collectorNumber || '').trim().toLowerCase();
-            const normColLower = String(normCol.normalized || '').trim().toLowerCase();
-            const engNameLower = String(concept.canonicalName || concept.localizedNames?.it || '').trim().toLowerCase();
-
-            let scry =
-              (scryId && mtgBatchById?.get(scryId)) ||
-              (setLower && normColLower && mtgBatchBySetCol?.get(`${setLower}|${normColLower}`)) ||
-              (setLower && rawColLower && mtgBatchBySetCol?.get(`${setLower}|${rawColLower}`)) ||
-              (engNameLower && mtgBatchByName?.get(engNameLower)) ||
-              null;
-
-            let liveFallback = null;
-            if (!scry) {
-              liveFallback = await fetchLivePriceForVariant(ctx, {
-                gameId,
-                concept,
-                slot,
-                variant,
-                language: it.language
-              });
-            }
-
-            if (scry || liveFallback?.source) {
-              const scryPrice = scry
-                ? extractScryfallPriceByFinish(scry, variant.finish)
-                : {
-                    unitPrice: liveFallback.cmTrend,
-                    isEstimate: Boolean(liveFallback.cmIsEstimate),
-                    finishFallback: liveFallback.finishFallback || null
-                  };
-              const unitPrice = Number(scryPrice.unitPrice || 0);
-              const isEstimate = Boolean(scryPrice.isEstimate);
-              const finishFallback = scryPrice.finishFallback || null;
-              const priceSource = isEstimate ? 'scryfall_usd_est' : 'scryfall_eur';
-              const resolvedScryfallId = scry?.id || liveFallback?.scryfallId || variant.externalIds?.scryfallId || null;
-              const mechanics = scry ? extractScryfallMechanics(scry) : liveFallback?.mechanics || null;
-              const images = scry ? extractMtgScryfallImages(scry) : liveFallback?.images || null;
-
-              console.log(
-                `[PRICE_TRACE] gameId=mtg code=${variant.printedCode || ''} finish=${variant.finish || ''} source=${priceSource} finalPrice=${unitPrice} fallback=${finishFallback || 'none'}`
-              );
-
-              variant.priceCache = {
-                cmMin: unitPrice,
-                cmTrend: unitPrice,
-                cmIsEstimate: isEstimate,
-                ctMin: 0,
-                ctTrend: 0,
-                ctConfidence: 'none',
-                ebTrend: 0,
-                marketAvgEur: unitPrice,
-                priceSource,
-                ...(finishFallback ? { finishFallback } : {}),
-                pricingVersion: PRICING_LOGIC_VERSION,
-                updatedAt: new Date().toISOString(),
-                ttlExpiresAt: Date.now() + 24 * 60 * 60 * 1000
-              };
-
-              const nextExtIds = { ...(variant.externalIds || {}) };
-              if (resolvedScryfallId) {
-                nextExtIds.scryfallId = String(resolvedScryfallId).trim();
-              }
-              if (isResetMode) {
-                delete nextExtIds.cardtraderBlueprintId;
-              }
-              variant.externalIds = nextExtIds;
-
-              if (concept && concept.conceptId) {
-                let conceptDirty = false;
-                if (mechanics) {
-                  concept.mechanics = mechanics;
-                  if (!concept.oracleText && mechanics.oracleText) concept.oracleText = mechanics.oracleText;
-                  if (!concept.cardType && mechanics.typeLine) concept.cardType = mechanics.typeLine;
-                  conceptDirty = true;
-                }
-                if (images) {
-                  if (!concept.imageUrl && images.imageUrl) {
-                    concept.imageUrl = images.imageUrl;
-                    conceptDirty = true;
-                  }
-                  if (!concept.imageUrlLarge && images.imageUrlLarge) {
-                    concept.imageUrlLarge = images.imageUrlLarge;
-                    conceptDirty = true;
-                  }
-                }
-                if (conceptDirty) {
-                  store._dirty.concepts.add(concept.conceptId);
-                }
-              }
-
-              it.price = unitPrice;
-              store._dirty.variants.add(variant.variantId);
-              updatedCount++;
-              legacyToSync.push({
-                enrichedVariant: {
-                  ...variant,
-                  name: concept.localizedNames?.it || concept.canonicalName,
-                  englishName: concept.canonicalName,
-                  expansion: slot.setName,
-                  imageUrl: concept.imageUrl,
-                  imageUrlLarge: concept.imageUrlLarge
-                },
-                language: it.language || 'Italiano (ITA)',
-                deltaQty: 0
-              });
-            } else {
-              console.log(
-                `[PRICE_TRACE] gameId=mtg code=${variant.printedCode || ''} finish=${variant.finish || ''} source=none finalPrice=0 fallback=none`
-              );
-              failedCount++;
-            }
-          } catch (err) {
-            console.error(`[SCRYFALL_ERROR] code=${variant.printedCode || ''} msg=${err?.message || String(err)}`);
-            failedCount++;
-          }
-          continue;
+        const normCol = normalizeMtgCollectorNumber(slot.collectorNumber || '');
+        return {
+          scryfallId: variant.externalIds?.scryfallId || null,
+          set: slot.setCode || '',
+          collector_number: normCol.normalized || slot.collectorNumber || '',
+          name: concept.canonicalName || concept.localizedNames?.it || ''
+        };
+      });
+      const collRes = await fetchScryfallCollection(batchDescriptors);
+      mtgBatchById = new Map();
+      mtgBatchBySetCol = new Map();
+      mtgBatchByName = new Map();
+      for (const sc of collRes.data || []) {
+        if (sc.id) mtgBatchById.set(String(sc.id).toLowerCase(), sc);
+        if (sc.set && sc.collector_number) {
+          mtgBatchBySetCol.set(`${String(sc.set).toLowerCase()}|${String(sc.collector_number).toLowerCase()}`, sc);
         }
+        if (sc.name) mtgBatchByName.set(String(sc.name).toLowerCase(), sc);
+      }
+    }
 
+    for (const { it, variant, staleVersion } of toProcess) {
+      if (Date.now() > deadlineMs) {
+        stoppedByBudget = true;
+        break;
+      }
+      if (isManualProtected(it, variant)) {
+        skippedManual++;
+        continue;
+      }
+      processed++;
+      processedCodes.push(variant.printedCode || '');
+      const concept = store.data.concepts[variant.conceptId] || {};
+      const slot = store.data.expansionSlots[variant.slotId] || {};
+      const isResetMode = force || staleVersion;
+      const prevPrice = getEffectiveItemUnitPrice(it);
+
+      if (gameId === 'mtg') {
         try {
-          const live = await fetchLivePriceForVariant(ctx, {
-            gameId,
-            concept,
-            slot,
-            variant,
-            language: it.language
-          });
+          const scryId = String(variant.externalIds?.scryfallId || '').trim().toLowerCase();
+          const setLower = String(slot.setCode || '').trim().toLowerCase();
+          const normCol = normalizeMtgCollectorNumber(slot.collectorNumber || '');
+          const rawColLower = String(slot.collectorNumber || '').trim().toLowerCase();
+          const normColLower = String(normCol.normalized || '').trim().toLowerCase();
+          const engNameLower = String(concept.canonicalName || concept.localizedNames?.it || '').trim().toLowerCase();
 
-          const prev = variant.priceCache || {};
-          const nextCmMin = live.cmMin > 0 ? live.cmMin : (isResetMode ? 0 : (Number(prev.cmMin) || 0));
-          const nextCmTrend = live.cmTrend > 0 ? live.cmTrend : (isResetMode ? 0 : (Number(prev.cmTrend) || 0));
-          const nextCtMin = live.ctMin > 0 ? live.ctMin : (isResetMode ? 0 : (Number(prev.ctMin) || 0));
-          const nextCtTrend = live.ctTrend > 0 ? live.ctTrend : (isResetMode ? 0 : (Number(prev.ctTrend) || 0));
-          const nextEbTrend = live.ebTrend > 0 ? live.ebTrend : (isResetMode ? 0 : (Number(prev.ebTrend) || 0));
+          let scry =
+            (scryId && mtgBatchById?.get(scryId)) ||
+            (setLower && normColLower && mtgBatchBySetCol?.get(`${setLower}|${normColLower}`)) ||
+            (setLower && rawColLower && mtgBatchBySetCol?.get(`${setLower}|${rawColLower}`)) ||
+            (engNameLower && mtgBatchByName?.get(engNameLower)) ||
+            null;
 
-          const { finalPrice: nextMarketAvg, priceWarning } = reconcileProviderPrices({
-            ctTrend: nextCtTrend,
-            ctConfidence: live.ctConfidence || (nextCtTrend > 0 ? 'medium' : 'none'),
-            ctEditionMatched: live.ctEditionMatched,
-            cmTrend: nextCmTrend,
-            ebTrend: nextEbTrend
-          });
-
-          const bpDebugStr = (live.bpDebug && (!live.blueprintId || (live.ctMatchedCount || 0) === 0))
-            ? ` bpDebug=${JSON.stringify(live.bpDebug)}`
-            : '';
-          if (live.bpDebug && (!live.blueprintId || (live.ctMatchedCount || 0) === 0)) {
-            traceFailures.push({
-              code: variant.printedCode || '',
-              rarity: variant.rarity || '',
-              bpId: live.blueprintId || null,
-              bpDebug: live.bpDebug
+          let liveFallback = null;
+          if (!scry) {
+            liveFallback = await fetchLivePriceForVariant(ctx, {
+              gameId,
+              concept,
+              slot,
+              variant,
+              language: it.language
             });
           }
-          if (gameId === 'riftbound') {
-            console.log(
-              `[PRICE_TRACE] gameId=riftbound dotggId=${live.dotggId || 'none'} finish=${variant.finish || ''} cmPrice=${live.dotggCmPrice || 0} cmFoilPrice=${live.dotggCmFoilPrice || 0} finalPrice=${nextMarketAvg} priceSource=${live.priceSource || (nextCtTrend > 0 ? 'cardtrader' : 'none')}`
-            );
-          } else {
-            console.log(
-              `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" expMatched="${live.bpDebug?.expMatched || '-'}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
-            );
-          }
 
-          if (live.source || isResetMode) {
-            const resolvedPriceSource =
-              gameId === 'riftbound' && nextCtTrend === 0 && live.priceSource
-                ? live.priceSource
-                : (live.priceSource && nextCtTrend === 0 ? live.priceSource : undefined);
+          if (scry || liveFallback?.source) {
+            const scryPrice = scry
+              ? extractScryfallPriceByFinish(scry, variant.finish)
+              : {
+                  unitPrice: liveFallback.cmTrend,
+                  isEstimate: Boolean(liveFallback.cmIsEstimate),
+                  finishFallback: liveFallback.finishFallback || null
+                };
+            const unitPrice = Number(scryPrice.unitPrice || 0);
+            const isEstimate = Boolean(scryPrice.isEstimate);
+            const finishFallback = scryPrice.finishFallback || null;
+            const priceSource = isEstimate ? 'scryfall_usd_est' : 'scryfall_eur';
+            const resolvedScryfallId = scry?.id || liveFallback?.scryfallId || variant.externalIds?.scryfallId || null;
+            const mechanics = scry ? extractScryfallMechanics(scry) : liveFallback?.mechanics || null;
+            const images = scry ? extractMtgScryfallImages(scry) : liveFallback?.images || null;
+
+            console.log(
+              `[PRICE_TRACE] gameId=mtg code=${variant.printedCode || ''} finish=${variant.finish || ''} source=${priceSource} finalPrice=${unitPrice} fallback=${finishFallback || 'none'}`
+            );
+
             variant.priceCache = {
-              cmMin: nextCmMin,
-              cmTrend: nextCmTrend,
-              cmIsEstimate: Boolean(live.cmIsEstimate),
-              ctMin: nextCtMin,
-              ctTrend: nextCtTrend,
-              ctConfidence: live.ctConfidence || 'none',
-              ebTrend: nextEbTrend,
-              marketAvgEur: nextMarketAvg,
-              ...(resolvedPriceSource ? { priceSource: resolvedPriceSource } : {}),
+              cmMin: unitPrice,
+              cmTrend: unitPrice,
+              cmIsEstimate: isEstimate,
+              ctMin: 0,
+              ctTrend: 0,
+              ctConfidence: 'none',
+              ebTrend: 0,
+              marketAvgEur: unitPrice,
+              priceSource,
+              ...(finishFallback ? { finishFallback } : {}),
               pricingVersion: PRICING_LOGIC_VERSION,
-              ...(priceWarning ? { priceWarning } : {}),
               updatedAt: new Date().toISOString(),
               ttlExpiresAt: Date.now() + 24 * 60 * 60 * 1000
             };
-            const nextExtIds = { ...(variant.externalIds || {}) };
-            if (live.blueprintId && nextCtTrend > 0) {
-              nextExtIds.cardtraderBlueprintId = live.blueprintId;
-            } else if (isResetMode) {
-              delete nextExtIds.cardtraderBlueprintId;
+            if (unitPrice > 0) {
+              store.updateVariantPriceStats(variant, unitPrice, prevPrice);
             }
-            if (gameId === 'riftbound' && live.dotggId) {
-              nextExtIds.dotggId = live.dotggId;
+
+            const nextExtIds = { ...(variant.externalIds || {}) };
+            if (resolvedScryfallId) {
+              nextExtIds.scryfallId = String(resolvedScryfallId).trim();
+            }
+            if (isResetMode) {
+              delete nextExtIds.cardtraderBlueprintId;
             }
             variant.externalIds = nextExtIds;
 
-            if (gameId === 'riftbound' && concept && concept.conceptId && live.images?.imageUrl) {
+            if (concept && concept.conceptId) {
               let conceptDirty = false;
-              if (!concept.imageUrl) {
-                concept.imageUrl = live.images.imageUrl;
+              if (mechanics) {
+                concept.mechanics = mechanics;
+                if (!concept.oracleText && mechanics.oracleText) concept.oracleText = mechanics.oracleText;
+                if (!concept.cardType && mechanics.typeLine) concept.cardType = mechanics.typeLine;
                 conceptDirty = true;
               }
-              if (!concept.imageUrlLarge) {
-                concept.imageUrlLarge = live.images.imageUrlLarge || live.images.imageUrl;
-                conceptDirty = true;
+              if (images) {
+                if (!concept.imageUrl && images.imageUrl) {
+                  concept.imageUrl = images.imageUrl;
+                  conceptDirty = true;
+                }
+                if (!concept.imageUrlLarge && images.imageUrlLarge) {
+                  concept.imageUrlLarge = images.imageUrlLarge;
+                  conceptDirty = true;
+                }
               }
               if (conceptDirty) {
                 store._dirty.concepts.add(concept.conceptId);
               }
             }
 
-            it.price = nextMarketAvg;
+            it.price = unitPrice;
             store._dirty.variants.add(variant.variantId);
             updatedCount++;
             legacyToSync.push({
@@ -2097,31 +2090,199 @@ async function handleScannerRequest(req, res, ctx) {
               deltaQty: 0
             });
           } else {
+            console.log(
+              `[PRICE_TRACE] gameId=mtg code=${variant.printedCode || ''} finish=${variant.finish || ''} source=none finalPrice=0 fallback=none`
+            );
             failedCount++;
           }
         } catch (err) {
-          console.error(`[CT_ERROR] code=${variant.printedCode || ''} msg=${err?.message || String(err)}`);
+          console.error(`[SCRYFALL_ERROR] code=${variant.printedCode || ''} msg=${err?.message || String(err)}`);
           failedCount++;
         }
-        await new Promise((r) => setTimeout(r, 100));
+        continue;
       }
 
-      const remaining = Math.max(0, pool.length - offset - processed);
-      console.log(
-        `[PRICE_BATCH_END] total=${pool.length} processed=${processed} skippedManual=${skippedManual} stoppedByBudget=${stoppedByBudget} remaining=${remaining} codes=${JSON.stringify(processedCodes)}`
-      );
+      try {
+        const live = await fetchLivePriceForVariant(ctx, {
+          gameId,
+          concept,
+          slot,
+          variant,
+          language: it.language
+        });
 
-      let tursoSynced = true;
-      let tursoError = null;
-      if (updatedCount > 0) {
-        await store.save();
-        await store.flushSave();
-        if (legacyToSync.length > 0) {
-          const legacyRes = await syncVariantsBatchToLegacyStores(ctx, legacyToSync);
-          tursoSynced = legacyRes.tursoSynced !== false;
-          tursoError = legacyRes.tursoError || null;
+        const prev = variant.priceCache || {};
+        const nextCmMin = live.cmMin > 0 ? live.cmMin : (isResetMode ? 0 : (Number(prev.cmMin) || 0));
+        const nextCmTrend = live.cmTrend > 0 ? live.cmTrend : (isResetMode ? 0 : (Number(prev.cmTrend) || 0));
+        const nextCtMin = live.ctMin > 0 ? live.ctMin : (isResetMode ? 0 : (Number(prev.ctMin) || 0));
+        const nextCtTrend = live.ctTrend > 0 ? live.ctTrend : (isResetMode ? 0 : (Number(prev.ctTrend) || 0));
+        const nextEbTrend = live.ebTrend > 0 ? live.ebTrend : (isResetMode ? 0 : (Number(prev.ebTrend) || 0));
+
+        const { finalPrice: nextMarketAvg, priceWarning } = reconcileProviderPrices({
+          ctTrend: nextCtTrend,
+          ctConfidence: live.ctConfidence || (nextCtTrend > 0 ? 'medium' : 'none'),
+          ctEditionMatched: live.ctEditionMatched,
+          cmTrend: nextCmTrend,
+          ebTrend: nextEbTrend
+        });
+
+        const bpDebugStr = (live.bpDebug && (!live.blueprintId || (live.ctMatchedCount || 0) === 0))
+          ? ` bpDebug=${JSON.stringify(live.bpDebug)}`
+          : '';
+        if (live.bpDebug && (!live.blueprintId || (live.ctMatchedCount || 0) === 0)) {
+          traceFailures.push({
+            code: variant.printedCode || '',
+            rarity: variant.rarity || '',
+            bpId: live.blueprintId || null,
+            bpDebug: live.bpDebug
+          });
         }
+        if (gameId === 'riftbound') {
+          console.log(
+            `[PRICE_TRACE] gameId=riftbound dotggId=${live.dotggId || 'none'} finish=${variant.finish || ''} cmPrice=${live.dotggCmPrice || 0} cmFoilPrice=${live.dotggCmFoilPrice || 0} finalPrice=${nextMarketAvg} priceSource=${live.priceSource || (nextCtTrend > 0 ? 'cardtrader' : 'none')}`
+          );
+        } else {
+          console.log(
+            `[PRICE_TRACE] code=${variant.printedCode || ''} rarity="${variant.rarity || ''}" expMatched="${live.bpDebug?.expMatched || '-'}" bpId=${live.blueprintId || 'none'} bpNum="${live.blueprintNum || '-'}" bpTitle="${live.blueprintTitle || '-'}" filterLevel="${live.ctFilterLevel || '-'}" matchedCount=${live.ctMatchedCount || 0} ct=${nextCtMin}/${nextCtTrend}(${live.ctConfidence || 'none'}) cm=${nextCmTrend}${live.cmIsEstimate ? '(est)' : ''} finalPrice=${nextMarketAvg}${bpDebugStr}${priceWarning ? ` WARN="${priceWarning}"` : ''}`
+          );
+        }
+
+        if (live.source || isResetMode) {
+          const resolvedPriceSource =
+            gameId === 'riftbound' && nextCtTrend === 0 && live.priceSource
+              ? live.priceSource
+              : (live.priceSource && nextCtTrend === 0 ? live.priceSource : undefined);
+          variant.priceCache = {
+            cmMin: nextCmMin,
+            cmTrend: nextCmTrend,
+            cmIsEstimate: Boolean(live.cmIsEstimate),
+            ctMin: nextCtMin,
+            ctTrend: nextCtTrend,
+            ctConfidence: live.ctConfidence || 'none',
+            ebTrend: nextEbTrend,
+            marketAvgEur: nextMarketAvg,
+            ...(resolvedPriceSource ? { priceSource: resolvedPriceSource } : {}),
+            pricingVersion: PRICING_LOGIC_VERSION,
+            ...(priceWarning ? { priceWarning } : {}),
+            updatedAt: new Date().toISOString(),
+            ttlExpiresAt: Date.now() + 24 * 60 * 60 * 1000
+          };
+          if (nextMarketAvg > 0) {
+            store.updateVariantPriceStats(variant, nextMarketAvg, prevPrice);
+          }
+          const nextExtIds = { ...(variant.externalIds || {}) };
+          if (live.blueprintId && nextCtTrend > 0) {
+            nextExtIds.cardtraderBlueprintId = live.blueprintId;
+          } else if (isResetMode) {
+            delete nextExtIds.cardtraderBlueprintId;
+          }
+          if (gameId === 'riftbound' && live.dotggId) {
+            nextExtIds.dotggId = live.dotggId;
+          }
+          variant.externalIds = nextExtIds;
+
+          if (gameId === 'riftbound' && concept && concept.conceptId && live.images?.imageUrl) {
+            const nextImg = String(live.images.imageUrl).trim();
+            const nextImgLarge = String(live.images.imageUrlLarge || nextImg).trim();
+            let conceptDirty = false;
+            if (nextImg && concept.imageUrl !== nextImg) {
+              concept.imageUrl = nextImg;
+              conceptDirty = true;
+            }
+            if (nextImgLarge && concept.imageUrlLarge !== nextImgLarge) {
+              concept.imageUrlLarge = nextImgLarge;
+              conceptDirty = true;
+            }
+            if (conceptDirty) {
+              store._dirty.concepts.add(concept.conceptId);
+            }
+          }
+
+          it.price = nextMarketAvg;
+          store._dirty.variants.add(variant.variantId);
+          updatedCount++;
+          legacyToSync.push({
+            enrichedVariant: {
+              ...variant,
+              name: concept.localizedNames?.it || concept.canonicalName,
+              englishName: concept.canonicalName,
+              expansion: slot.setName,
+              imageUrl: concept.imageUrl,
+              imageUrlLarge: concept.imageUrlLarge
+            },
+            language: it.language || 'Italiano (ITA)',
+            deltaQty: 0
+          });
+        } else {
+          failedCount++;
+        }
+      } catch (err) {
+        console.error(`[CT_ERROR] code=${variant.printedCode || ''} msg=${err?.message || String(err)}`);
+        failedCount++;
       }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const remaining = Math.max(0, pool.length - offset - processed);
+    console.log(
+      `[PRICE_BATCH_END] gameId=${gameId} total=${pool.length} processed=${processed} skippedManual=${skippedManual} stoppedByBudget=${stoppedByBudget} remaining=${remaining} codes=${JSON.stringify(processedCodes)}`
+    );
+
+    let tursoSynced = true;
+    let tursoError = null;
+    if (!skipSave && updatedCount > 0) {
+      await store.save();
+      await store.flushSave();
+      if (legacyToSync.length > 0) {
+        const legacyRes = await syncVariantsBatchToLegacyStores(ctx, legacyToSync);
+        tursoSynced = legacyRes.tursoSynced !== false;
+        tursoError = legacyRes.tursoError || null;
+      }
+    }
+
+    return {
+      gameId,
+      total: pool.length,
+      processed,
+      skippedManual,
+      stoppedByBudget,
+      remaining,
+      codes: processedCodes,
+      traceFailures,
+      updatedCount,
+      failedCount,
+      remainingCount: remaining,
+      tursoSynced,
+      tursoError,
+      legacyToSync
+    };
+  };
+
+  // 2a. Refresh reale quotazioni prezzi per il compartimento attivo (batching + rate-limit sicuro per Render Free)
+  if (urlPath === '/api/arch/inventory/refresh-prices' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req).catch(() => ({}));
+      const gameId = normalizeCanonicalGameId(payload.gameId || parsedUrl.searchParams.get('gameId') || 'yugioh');
+      const batchLimit = Math.min(25, Math.max(1, parseInt(payload.limit, 10) || 15));
+      const force = Boolean(payload.force);
+      const queryStr = String(payload.query || '').trim().toLowerCase();
+      const targetCodes = Array.isArray(payload.codes)
+        ? new Set(payload.codes.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean))
+        : null;
+      const hasOffset = payload.offset !== undefined && payload.offset !== null && payload.offset !== '';
+      const offset = hasOffset ? Math.max(0, parseInt(payload.offset, 10) || 0) : 0;
+
+      const resBatch = await runPriceRefreshForGame({
+        gameId,
+        limit: batchLimit,
+        force,
+        queryStr,
+        targetCodes,
+        offset,
+        hasOffset,
+        budgetMs: 18000,
+        skipSave: false
+      });
 
       const refreshedItems = store.getEnrichedInventory(gameId);
       const compartmentValueEur = refreshedItems.reduce(
@@ -2132,21 +2293,353 @@ async function handleScannerRequest(req, res, ctx) {
       sendJson(res, 200, {
         success: true,
         gameId,
-        total: pool.length,
-        processed,
-        skippedManual,
-        stoppedByBudget,
-        remaining,
-        codes: processedCodes,
-        traceFailures,
-        updatedCount,
-        failedCount,
-        remainingCount: remaining,
-        tursoSynced,
-        ...(tursoError ? { tursoError } : {}),
+        total: resBatch.total,
+        processed: resBatch.processed,
+        skippedManual: resBatch.skippedManual,
+        stoppedByBudget: resBatch.stoppedByBudget,
+        remaining: resBatch.remaining,
+        codes: resBatch.codes,
+        traceFailures: resBatch.traceFailures,
+        updatedCount: resBatch.updatedCount,
+        failedCount: resBatch.failedCount,
+        remainingCount: resBatch.remainingCount,
+        tursoSynced: resBatch.tursoSynced,
+        ...(resBatch.tursoError ? { tursoError: resBatch.tursoError } : {}),
         totalValueEur: Number(compartmentValueEur.toFixed(2)),
         totalCopies: refreshedItems.reduce((s, i) => s + (Number(i.quantity) || 0), 0),
         items: refreshedItems
+      });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  // 2a-bis. Scan prezzi automatico schedulato (Lunedì e Mercoledì) su tutti i giochi
+  if (urlPath === '/api/arch/inventory/scheduled-price-scan' && req.method === 'POST') {
+    const cronSecret = String(process.env.CRON_SECRET || '').trim();
+    const headerSecret = String(req.headers['x-cron-secret'] || '').trim();
+    const secretOk = Boolean(cronSecret && headerSecret === cronSecret);
+    const sessionOk = ctx.authConfig?.enabled ? checkWriteAuth() : !cronSecret;
+    if (!secretOk && !sessionOk) {
+      sendJson(res, 401, { success: false, error: 'Non autorizzato per scheduled-price-scan.' });
+      return true;
+    }
+
+    try {
+      const payload = await readJsonBody(req).catch(() => ({}));
+      const games = ['yugioh', 'mtg', 'pokemon', 'riftbound'];
+      const perGameLimit = Math.min(100, Math.max(10, parseInt(payload.limitPerGame, 10) || 40));
+      const resultsByGame = {};
+      const allLegacy = [];
+      let totalUpdated = 0;
+      let totalFailed = 0;
+      let totalSkippedManual = 0;
+
+      for (const g of games) {
+        const resG = await runPriceRefreshForGame({
+          gameId: g,
+          limit: perGameLimit,
+          force: false,
+          budgetMs: 18000,
+          skipSave: true
+        });
+        resultsByGame[g] = {
+          total: resG.total,
+          processed: resG.processed,
+          updatedCount: resG.updatedCount,
+          failedCount: resG.failedCount,
+          skippedManual: resG.skippedManual,
+          remaining: resG.remaining
+        };
+        totalUpdated += resG.updatedCount;
+        totalFailed += resG.failedCount;
+        totalSkippedManual += resG.skippedManual;
+        if (resG.legacyToSync?.length) {
+          allLegacy.push(...resG.legacyToSync);
+        }
+      }
+
+      const scanIso = new Date().toISOString();
+      store.data.lastScheduledPriceScanAt = scanIso;
+      store._dirty.meta = true;
+      await store.save();
+      const flushRes = await store.flushSave();
+      let tursoSynced = flushRes?.ok !== false;
+      let tursoError = flushRes?.error || null;
+
+      if (allLegacy.length > 0) {
+        const legacyRes = await syncVariantsBatchToLegacyStores(ctx, allLegacy);
+        tursoSynced = Boolean(tursoSynced && legacyRes.tursoSynced !== false);
+        if (legacyRes.tursoError) tursoError = legacyRes.tursoError;
+      }
+
+      sendJson(res, 200, {
+        success: true,
+        lastScheduledPriceScanAt: scanIso,
+        totalUpdated,
+        totalFailed,
+        totalSkippedManual,
+        resultsByGame,
+        tursoSynced,
+        ...(tursoError ? { tursoError } : {})
+      });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return true;
+  }
+
+  // 2a-ter. Aggiornamento rapido variante / assegnazione deck / reset prezzo manuale
+  if (urlPath === '/api/arch/inventory/update-card' && req.method === 'PATCH') {
+    if (!checkWriteAuth()) {
+      sendJson(res, 401, {
+        success: false,
+        error: 'Sessione 2FA richiesta per aggiornare la carta.'
+      });
+      return true;
+    }
+    try {
+      const payload = await readJsonBody(req);
+      const {
+        gameId = 'yugioh',
+        inventoryId = null,
+        id = null,
+        key = null,
+        variantId = null,
+        artVariant,
+        deckAssignments,
+        resetManualPrice = false
+      } = payload || {};
+
+      if (!inventoryId && !id && !key && !variantId) {
+        sendJson(res, 400, { success: false, error: 'inventoryId o variantId obbligatorio.' });
+        return true;
+      }
+
+      const canonicalGameId = normalizeCanonicalGameId(gameId);
+      const existingInv = store.findInventoryItem({
+        inventoryId,
+        id,
+        key,
+        variantId,
+        gameId: canonicalGameId
+      });
+      if (!existingInv) {
+        sendJson(res, 404, { success: false, error: 'Carta non trovata nell\'inventario utente.' });
+        return true;
+      }
+
+      const itemGameId = normalizeCanonicalGameId(existingInv.gameId || canonicalGameId);
+      let targetInv = existingInv;
+      let targetVar = store.data.variants[existingInv.variantId] || null;
+      let concept = store.data.concepts[existingInv.conceptId] || {};
+      let slot = store.data.expansionSlots[existingInv.slotId] || {};
+
+      // 1. Aggiorna deckAssignments se fornito
+      if (deckAssignments !== undefined) {
+        targetInv.deckAssignments = store.normalizeDeckAssignments(deckAssignments, targetInv.quantity);
+        targetInv.updatedAt = new Date().toISOString();
+        store._dirty.inventory.add(targetInv.inventoryId);
+      }
+
+      // 2. Aggiorna artVariant (e miniatura coerente) senza mai impostare priceSource = 'manual'
+      const hasArtChange = artVariant !== undefined && artVariant !== null && String(artVariant).trim() !== '';
+      const wasManualPrice = targetVar?.priceCache?.priceSource === 'manual';
+
+      if (hasArtChange && targetVar) {
+        const rawArt = String(artVariant).trim().toLowerCase();
+        const nextArtVariant = (itemGameId === 'mtg' || itemGameId === 'riftbound')
+          ? (rawArt && rawArt !== 'normal' ? rawArt : 'standard')
+          : ((rawArt === 'extended' || rawArt === 'alt_art') ? 'extended' : 'standard');
+
+        let nextImageUrl = concept.imageUrl || '';
+        let nextImageUrlLarge = concept.imageUrlLarge || concept.imageUrl || '';
+        let resolvedDotggId = targetVar.externalIds?.dotggId || null;
+
+        if (itemGameId === 'riftbound') {
+          try {
+            const catalog = await riftboundDotggService.getCatalog();
+            const dotggCard = riftboundDotggService.findCardByInventoryItem(
+              {
+                name: concept.localizedNames?.it || '',
+                englishName: concept.canonicalName || '',
+                canonicalName: concept.canonicalName || '',
+                code: targetVar.printedCode || '',
+                printedCode: targetVar.printedCode || '',
+                setCode: slot.setCode || '',
+                rarity: targetVar.rarity || '',
+                artVariant: nextArtVariant,
+                externalIds: {}
+              },
+              catalog
+            );
+            if (dotggCard) {
+              if (dotggCard.imageUrl) {
+                nextImageUrl = dotggCard.imageUrl;
+                nextImageUrlLarge = dotggCard.imageUrl;
+              }
+              if (dotggCard.id) resolvedDotggId = dotggCard.id;
+            }
+          } catch (_) {}
+        } else if (itemGameId === 'yugioh') {
+          try {
+            const ygoNorm = normalizeYgoSetCodeToEn(targetVar.printedCode || '');
+            let ygoCard = null;
+            if (concept.passcode) {
+              const ci = await httpsGetJson(
+                `https://db.ygoprodeck.com/api/v7/cardinfo.php?id=${encodeURIComponent(String(concept.passcode))}`
+              ).catch(() => null);
+              ygoCard = ci?.data?.[0] || null;
+            }
+            if (!ygoCard && ygoNorm) {
+              const setInfo = await httpsGetJson(
+                `https://db.ygoprodeck.com/api/v7/cardsetsinfo.php?setcode=${encodeURIComponent(ygoNorm.normalizedEnCode)}`
+              ).catch(() => null);
+              if (setInfo?.id) {
+                const ci = await httpsGetJson(
+                  `https://db.ygoprodeck.com/api/v7/cardinfo.php?id=${encodeURIComponent(String(setInfo.id))}`
+                ).catch(() => null);
+                ygoCard = ci?.data?.[0] || null;
+              }
+            }
+            if (!ygoCard && concept.canonicalName) {
+              const ci = await httpsGetJson(
+                `https://db.ygoprodeck.com/api/v7/cardinfo.php?name=${encodeURIComponent(concept.canonicalName)}`
+              ).catch(() => null);
+              ygoCard = ci?.data?.[0] || null;
+            }
+            const cardImages = Array.isArray(ygoCard?.card_images) ? ygoCard.card_images : [];
+            if (nextArtVariant === 'extended' && cardImages.length > 1) {
+              nextImageUrl = cardImages[1].image_url_small || cardImages[1].image_url || nextImageUrl;
+              nextImageUrlLarge = cardImages[1].image_url || nextImageUrl;
+            } else if (nextArtVariant === 'standard' && cardImages.length > 0) {
+              nextImageUrl = cardImages[0].image_url_small || cardImages[0].image_url || nextImageUrl;
+              nextImageUrlLarge = cardImages[0].image_url || nextImageUrl;
+            }
+          } catch (_) {}
+        }
+
+        const up = store.upsertCatalogChain({
+          game: itemGameId,
+          name: concept.localizedNames?.it || concept.canonicalName,
+          englishName: concept.canonicalName,
+          passcode: concept.passcode,
+          hp: concept.hp,
+          expansion: slot.setName,
+          expansionCode: slot.setCode,
+          collectorNumber: slot.collectorNumber,
+          code: targetVar.printedCode,
+          rarity: targetVar.rarity,
+          finish: targetVar.finish,
+          edition: targetVar.edition,
+          artVariant: nextArtVariant,
+          imageUrl: nextImageUrl,
+          imageUrlLarge: nextImageUrlLarge,
+          blueprintId: targetVar.externalIds?.cardtraderBlueprintId || null,
+          scryfallId: targetVar.externalIds?.scryfallId || null,
+          dotggId: resolvedDotggId,
+          cmMin: targetVar.priceCache?.cmMin || 0,
+          cmTrend: targetVar.priceCache?.cmTrend || 0,
+          ctMin: targetVar.priceCache?.ctMin || 0,
+          ctTrend: targetVar.priceCache?.ctTrend || 0,
+          ebTrend: targetVar.priceCache?.ebTrend || 0,
+          marketAvgEur: targetVar.priceCache?.marketAvgEur || 0,
+          priceSource: (resetManualPrice || wasManualPrice)
+            ? undefined
+            : targetVar.priceCache?.priceSource
+        });
+
+        const newVar = up.variant;
+        concept = up.concept;
+        slot = up.slot;
+
+        // Se cambia solo la variante su una carta con priceSource === 'manual', rimuovi manual
+        if ((resetManualPrice || wasManualPrice) && newVar.priceCache?.priceSource === 'manual') {
+          delete newVar.priceCache.priceSource;
+          store._dirty.variants.add(newVar.variantId);
+        }
+
+        if (newVar.variantId !== targetVar.variantId) {
+          const oldInvId = targetInv.inventoryId;
+          const newInvId = buildCanonicalInventoryId(newVar.variantId, targetInv.language, itemGameId);
+          const preservedQty = Math.max(1, Number(targetInv.quantity) || 1);
+          const preservedAssign = store.normalizeDeckAssignments(targetInv.deckAssignments, preservedQty);
+
+          delete store.data.inventory[oldInvId];
+          store._dirty.deletedInventory.add(oldInvId);
+          store._dirty.inventory.delete(oldInvId);
+
+          const existingAtTarget = store.data.inventory[newInvId];
+          const mergedQty = (existingAtTarget ? Number(existingAtTarget.quantity) || 0 : 0) + preservedQty;
+          const mergedAssign = store.normalizeDeckAssignments(
+            [...(existingAtTarget?.deckAssignments || []), ...preservedAssign],
+            mergedQty
+          );
+
+          store.data.inventory[newInvId] = {
+            inventoryId: newInvId,
+            gameId: itemGameId,
+            setId: newVar.setId,
+            slotId: newVar.slotId,
+            conceptId: newVar.conceptId,
+            variantId: newVar.variantId,
+            language: targetInv.language,
+            quantity: mergedQty,
+            deckAssignments: mergedAssign,
+            roiSignature: targetInv.roiSignature || existingAtTarget?.roiSignature || null,
+            updatedAt: new Date().toISOString()
+          };
+          store._dirty.inventory.add(newInvId);
+          store._dirty.deletedInventory.delete(newInvId);
+          targetInv = store.data.inventory[newInvId];
+        }
+        targetVar = newVar;
+      } else if (resetManualPrice && targetVar?.priceCache?.priceSource === 'manual') {
+        delete targetVar.priceCache.priceSource;
+        store._dirty.variants.add(targetVar.variantId);
+      }
+
+      await store.save();
+      const flushRes = await store.flushSave();
+      let tursoSynced = flushRes?.ok !== false;
+      let tursoError = flushRes?.error || null;
+
+      const legacySync = await syncVariantsBatchToLegacyStores(ctx, [
+        {
+          enrichedVariant: {
+            ...(targetVar || {}),
+            gameId: itemGameId,
+            printedCode: targetVar?.printedCode || targetInv.code || '',
+            expansionCode: slot.setCode || '',
+            collectorNumber: slot.collectorNumber || '',
+            passcode: concept.passcode || '',
+            rarity: targetVar?.rarity || 'Common',
+            finish: targetVar?.finish || 'Standard',
+            edition: targetVar?.edition || 'Standard',
+            artVariant: targetVar?.artVariant || 'standard',
+            name: concept.localizedNames?.it || concept.canonicalName || '',
+            englishName: concept.canonicalName || '',
+            expansion: slot.setName || '',
+            imageUrl: concept.imageUrl || '',
+            imageUrlLarge: concept.imageUrlLarge || ''
+          },
+          language: targetInv.language || 'Italiano (ITA)',
+          deltaQty: 0,
+          setExactQty: targetInv.quantity
+        }
+      ]);
+      tursoSynced = Boolean(tursoSynced && legacySync.tursoSynced !== false);
+      if (legacySync.tursoError) tursoError = legacySync.tursoError;
+
+      metaDeckRepository.invalidateRankingCache(itemGameId);
+      const updatedItem = store.getEnrichedInventory(itemGameId).find((it) => it.inventoryId === targetInv.inventoryId) || null;
+
+      sendJson(res, 200, {
+        success: true,
+        tursoSynced,
+        ...(tursoError ? { tursoError } : {}),
+        item: updatedItem
       });
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });

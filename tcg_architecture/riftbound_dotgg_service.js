@@ -393,35 +393,104 @@ async function getCatalog() {
   return value;
 }
 
+function isRiftboundAltPrinting(card) {
+  if (!card || typeof card !== 'object') return false;
+  const rar = normalizeRiftboundRarity(card.rarity).toLowerCase();
+  if (
+    rar === 'alternate art' ||
+    rar === 'overnumbered' ||
+    rar === 'showcase' ||
+    rar === 'signed' ||
+    card.promo
+  ) {
+    return true;
+  }
+  const idStr = String(card.id || '').trim().toUpperCase();
+  const numPart = idStr.includes('-') ? idStr.split('-').slice(1).join('-') : idStr;
+  return /\d+[A-Z]+$/i.test(numPart);
+}
+
+function isCardCoherentWithItemVariant(card, item) {
+  if (!card || !item) return true;
+  const targetArt = String(item.artVariant || '').trim().toLowerCase();
+  const targetRar = normalizeRiftboundRarity(item.rarity).toLowerCase();
+  const wantsAlt =
+    (targetArt && targetArt !== 'standard' && targetArt !== 'normal') ||
+    targetRar === 'alternate art' ||
+    targetRar === 'overnumbered' ||
+    targetRar === 'showcase' ||
+    targetRar === 'signed';
+  const cardIsAlt = isRiftboundAltPrinting(card);
+  if (!wantsAlt) {
+    return !cardIsAlt;
+  }
+  if (!cardIsAlt) return false;
+  const cardTreatment = deriveRiftboundTreatment(card, card.id).artVariant;
+  if (targetArt && targetArt !== 'standard' && targetArt !== 'normal') {
+    return cardTreatment === targetArt;
+  }
+  if (targetRar) {
+    return normalizeRiftboundRarity(card.rarity).toLowerCase() === targetRar;
+  }
+  return true;
+}
+
 /**
  * Matches a local inventory item to a DotGG card.
- * Handles external ID mismatches (e.g. SFD-361724 -> SFD-029) by matching
- * normalizedName first and exact id/code as fallback (and honoring externalIds.dotggId).
+ * Priority 1: exact match by dotggId / code (distinguishing e.g. RAD-020 vs RAD-020A).
+ * Priority 2: normalizedName match filtered by coherence with artVariant / rarity.
  */
 function findCardByInventoryItem(item, catalog) {
   if (!item || !catalog) return null;
+  const itemCode = String(item.code || item.printedCode || item.id || '').trim().toUpperCase();
   const dotggId = String(item.externalIds?.dotggId || '').trim().toUpperCase();
-  if (dotggId && catalog.byId.has(dotggId)) {
-    return catalog.byId.get(dotggId);
+  const hasExplicitVariant = Boolean(item.artVariant || item.rarity);
+
+  // Priority 1a: exact code match in catalog.byId (e.g. RAD-020 vs RAD-020A)
+  if (itemCode && catalog.byId.has(itemCode)) {
+    const codeHit = catalog.byId.get(itemCode);
+    if (!hasExplicitVariant || isCardCoherentWithItemVariant(codeHit, item)) {
+      return codeHit;
+    }
   }
 
+  // Priority 1b: externalIds.dotggId if coherent with artVariant/rarity
+  if (dotggId && catalog.byId.has(dotggId)) {
+    const dotggHit = catalog.byId.get(dotggId);
+    if (!hasExplicitVariant || isCardCoherentWithItemVariant(dotggHit, item)) {
+      return dotggHit;
+    }
+  }
+
+  // Priority 2: normalizedName across all printings, filtered by artVariant / rarity coherence
+  const setPrefix = String(item.setCode || (itemCode.includes('-') ? itemCode.split('-')[0] : '') || '').trim().toUpperCase();
   const candidateNames = [item.englishName, item.canonicalName, item.name].filter(Boolean);
   for (const nm of candidateNames) {
     const norm = normalizeRiftboundName(nm);
     if (norm && catalog.byNormalizedName.has(norm)) {
       const list = catalog.byNormalizedName.get(norm);
       if (list.length === 1) return list[0];
-      // Prefer matching code if multiple printings exist
-      const itemCode = String(item.code || item.printedCode || '').trim().toUpperCase();
-      if (itemCode) {
-        const exact = list.find((c) => c.id.toUpperCase() === itemCode);
-        if (exact) return exact;
+
+      let pool = list;
+      if (setPrefix) {
+        const inSet = pool.filter((c) => String(c.id || '').toUpperCase().startsWith(`${setPrefix}-`));
+        if (inSet.length > 0) pool = inSet;
       }
-      return list[0];
+
+      if (itemCode) {
+        const exact = pool.find((c) => c.id.toUpperCase() === itemCode);
+        if (exact && (!hasExplicitVariant || isCardCoherentWithItemVariant(exact, item))) {
+          return exact;
+        }
+      }
+
+      const coherent = pool.filter((c) => isCardCoherentWithItemVariant(c, item));
+      if (coherent.length > 0) return coherent[0];
+
+      return pool[0];
     }
   }
 
-  const itemCode = String(item.code || item.printedCode || item.id || '').trim().toUpperCase();
   if (itemCode && catalog.byId.has(itemCode)) {
     return catalog.byId.get(itemCode);
   }

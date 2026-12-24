@@ -839,6 +839,33 @@ function runDeckGapAnalysis(
       const missingQty = reqQty - usableQty;
       totalCopiesOwned += usableQty;
 
+      // Risolvi assegnazioni deck (copie libere vs impegnate in altri deck)
+      const pcNorm = normalizePasscode(reqCard.passcode);
+      const cKeyNorm = normalizeConceptKey(reqCard.canonicalName);
+      const idx = ownedConceptData?.index || {};
+      const resolvedCid =
+        (pcNorm && idx.byPasscode?.get(pcNorm)) ||
+        (cKeyNorm && idx.byNormalizedCanonical?.get(cKeyNorm)) ||
+        (cKeyNorm && idx.byNormalizedAlias?.get(cKeyNorm)) ||
+        null;
+      const rawAssign =
+        (resolvedCid && ownedConceptData?.assignmentsByConceptId?.get(resolvedCid)) ||
+        (cKeyNorm && ownedConceptData?.assignmentsByNormalizedCanonical?.get(cKeyNorm)) ||
+        [];
+      const currentDeckLower = String(deck.name || '').trim().toLowerCase();
+      const assignedDecks = rawAssign
+        .filter((a) => !currentDeckLower || a.deckName.toLowerCase() !== currentDeckLower)
+        .map((a) => ({ deckName: a.deckName, qty: a.qty }));
+      const assignedQty = assignedDecks.reduce((s, a) => s + a.qty, 0);
+      const freeQty = Math.max(0, userQty - assignedQty);
+      const availabilityStatus = missingQty > 0
+        ? 'missing'
+        : freeQty >= reqQty
+          ? 'free'
+          : freeQty > 0
+            ? 'partial_in_decks'
+            : 'in_other_decks';
+
       const ownedForMain = Math.min(effMain, usableQty);
       const ownedForExtra = Math.min(effExtra, Math.max(0, usableQty - ownedForMain));
       mainOwned += ownedForMain;
@@ -850,6 +877,10 @@ function runDeckGapAnalysis(
         canonicalName: reqCard.canonicalName,
         passcode: reqCard.passcode || '',
         ownedQty: usableQty,
+        freeQty,
+        assignedQty,
+        assignedDecks,
+        availabilityStatus,
         requiredQty: reqQty
       });
 
@@ -858,6 +889,10 @@ function runDeckGapAnalysis(
           canonicalName: reqCard.canonicalName,
           passcode: reqCard.passcode || '',
           ownedQty: usableQty,
+          freeQty,
+          assignedQty,
+          assignedDecks,
+          availabilityStatus,
           requiredQty: reqQty,
           zone: effExtra > 0 && effMain === 0 ? 'extra' : 'main'
         });
@@ -870,6 +905,11 @@ function runDeckGapAnalysis(
           canonicalName: reqCard.canonicalName,
           passcode: reqCard.passcode || '',
           missingQty,
+          ownedQty: usableQty,
+          freeQty,
+          assignedQty,
+          assignedDecks,
+          availabilityStatus: 'missing',
           requiredQty: reqQty,
           unitPriceEur: Number(unitPrice.toFixed(2)),
           lineCostEur: lineCost,

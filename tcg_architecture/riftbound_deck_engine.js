@@ -373,6 +373,24 @@ function validateRiftboundDeck(partitioned) {
 function buildInventoryLookup(inventoryItems) {
   const byName = new Map();
   const byId = new Map();
+  const assignmentsByName = new Map();
+  const assignmentsById = new Map();
+
+  const mergeAssignments = (map, key, rawAssignments, maxQty) => {
+    if (!key || !Array.isArray(rawAssignments) || rawAssignments.length === 0) return;
+    const list = map.get(key) || [];
+    let remaining = Number.isFinite(maxQty) ? maxQty : Infinity;
+    for (const a of rawAssignments) {
+      const deckName = String(a?.deckName || '').trim();
+      const q = Math.min(remaining, Math.floor(Number(a?.qty) || 0));
+      if (!deckName || q < 1) continue;
+      remaining -= q;
+      const existing = list.find((x) => x.deckName.toLowerCase() === deckName.toLowerCase());
+      if (existing) existing.qty += q;
+      else list.push({ deckName, qty: q });
+    }
+    if (list.length > 0) map.set(key, list);
+  };
 
   for (const item of inventoryItems || []) {
     const qty = Number(item.quantity) || 0;
@@ -383,6 +401,7 @@ function buildInventoryLookup(inventoryItems) {
       const norm = normalizeRiftboundName(nm);
       if (norm) {
         byName.set(norm, (byName.get(norm) || 0) + qty);
+        mergeAssignments(assignmentsByName, norm, item.deckAssignments, qty);
       }
     }
 
@@ -391,11 +410,12 @@ function buildInventoryLookup(inventoryItems) {
       const upper = String(id).trim().toUpperCase();
       if (upper) {
         byId.set(upper, (byId.get(upper) || 0) + qty);
+        mergeAssignments(assignmentsById, upper, item.deckAssignments, qty);
       }
     }
   }
 
-  return { byName, byId };
+  return { byName, byId, assignmentsByName, assignmentsById };
 }
 
 /**
@@ -433,11 +453,15 @@ function matchInventoryToRiftboundDeck({ metaDeck, catalog, inventoryItems }) {
     const idUpper = String(slot.cardId || '').trim().toUpperCase();
     const matchKey = norm || idUpper;
 
+    const currentDeckName = String(metaDeck.humanname || metaDeck.name || '').trim().toLowerCase();
     let totalAvailable = 0;
+    let rawAssignments = [];
     if (norm && invLookup.byName.has(norm)) {
       totalAvailable = invLookup.byName.get(norm);
+      rawAssignments = invLookup.assignmentsByName.get(norm) || [];
     } else if (idUpper && invLookup.byId.has(idUpper)) {
       totalAvailable = invLookup.byId.get(idUpper);
+      rawAssignments = invLookup.assignmentsById.get(idUpper) || [];
     }
 
     const alreadyUsed = consumedByKey.get(matchKey) || 0;
@@ -446,6 +470,19 @@ function matchInventoryToRiftboundDeck({ metaDeck, catalog, inventoryItems }) {
     const missingQty = reqQty - ownedQty;
     consumedByKey.set(matchKey, alreadyUsed + ownedQty);
 
+    const assignedDecks = rawAssignments
+      .filter((a) => !currentDeckName || a.deckName.toLowerCase() !== currentDeckName)
+      .map((a) => ({ deckName: a.deckName, qty: a.qty }));
+    const assignedQty = assignedDecks.reduce((s, a) => s + a.qty, 0);
+    const freeQty = Math.max(0, remainingAvail - assignedQty);
+    const availabilityStatus = missingQty > 0
+      ? 'missing'
+      : freeQty >= reqQty
+        ? 'free'
+        : freeQty > 0
+          ? 'partial_in_decks'
+          : 'in_other_decks';
+
     ownedCount += ownedQty;
 
     if (ownedQty > 0) {
@@ -453,6 +490,10 @@ function matchInventoryToRiftboundDeck({ metaDeck, catalog, inventoryItems }) {
         cardId: slot.cardId,
         name: slot.name,
         ownedQty,
+        freeQty,
+        assignedQty,
+        assignedDecks,
+        availabilityStatus,
         requiredQty: reqQty,
         zone: slot.zone,
         imageUrl: slot.imageUrl || ''
@@ -467,6 +508,11 @@ function matchInventoryToRiftboundDeck({ metaDeck, catalog, inventoryItems }) {
         cardId: slot.cardId,
         name: slot.name,
         missingQty,
+        ownedQty,
+        freeQty,
+        assignedQty,
+        assignedDecks,
+        availabilityStatus: 'missing',
         requiredQty: reqQty,
         unitPriceEur,
         lineCostEur: lineCost,

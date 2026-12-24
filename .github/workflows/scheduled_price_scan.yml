@@ -1,0 +1,21 @@
+name: Scheduled Price Scan
+
+on:
+  schedule:
+    - cron: '0 7 * * 1,3'
+  workflow_dispatch:
+
+jobs:
+  price-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger scheduled price scan on Render
+        run: |
+          curl -sS -X POST "https://cardvault-tcg.onrender.com/api/arch/inventory/scheduled-price-scan" \
+            --max-time 90 \
+            --retry 2 \
+            --retry-delay 10 \
+            --fail-with-body \
+            -H "Content-Type: application/json" \
+            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" \
+            -d '{}'

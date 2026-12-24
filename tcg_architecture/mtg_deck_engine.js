@@ -213,13 +213,23 @@ function buildMtgInventoryMap(inventoryItems) {
     const qty = Number(item.quantity) || 0;
     if (qty <= 0) continue;
     const names = [item.englishName, item.canonicalName, item.name].filter(Boolean);
+    const itemAssigns = Array.isArray(item.deckAssignments) ? item.deckAssignments : [];
     for (const nm of names) {
       const norm = normalizeMtgName(nm);
       if (norm) {
         if (!byName.has(norm)) {
-          byName.set(norm, { qty: 0, item });
+          byName.set(norm, { qty: 0, item, assignments: [] });
         }
-        byName.get(norm).qty += qty;
+        const entry = byName.get(norm);
+        entry.qty += qty;
+        for (const a of itemAssigns) {
+          const dName = String(a?.deckName || '').trim();
+          const aQty = Math.floor(Number(a?.qty) || 0);
+          if (!dName || aQty < 1) continue;
+          const ex = entry.assignments.find((x) => x.deckName.toLowerCase() === dName.toLowerCase());
+          if (ex) ex.qty += aQty;
+          else entry.assignments.push({ deckName: dName, qty: aQty });
+        }
       }
     }
   }
@@ -266,13 +276,30 @@ async function analyzeMtgCommander({ commanderName, inventoryItems = [], include
   const cmdNorm = normalizeMtgName(commanderScry?.name || cleanName);
   const cmdOwnedQty = invMap.get(cmdNorm)?.qty || 0;
 
+  const currentDeckLower = String(commanderScry?.name || cleanName).trim().toLowerCase();
   for (const rc of recCards) {
     const invEntry = invMap.get(rc.normalizedName);
-    const ownedQty = invEntry ? Math.min(1, invEntry.qty) : 0;
+    const physicalQty = invEntry ? invEntry.qty : 0;
+    const ownedQty = invEntry ? Math.min(1, physicalQty) : 0;
+    const assignedDecks = (invEntry?.assignments || [])
+      .filter((a) => !currentDeckLower || a.deckName.toLowerCase() !== currentDeckLower)
+      .map((a) => ({ deckName: a.deckName, qty: a.qty }));
+    const assignedQty = assignedDecks.reduce((s, a) => s + a.qty, 0);
+    const freeQty = Math.max(0, physicalQty - assignedQty);
+    const availabilityStatus = ownedQty < 1
+      ? 'missing'
+      : freeQty >= 1
+        ? 'free'
+        : 'in_other_decks';
+
     if (ownedQty > 0) {
       ownedCards.push({
         name: rc.name,
         ownedQty: 1,
+        freeQty,
+        assignedQty,
+        assignedDecks,
+        availabilityStatus,
         requiredQty: 1,
         category: rc.category,
         synergy: rc.synergy,
@@ -317,6 +344,11 @@ async function analyzeMtgCommander({ commanderName, inventoryItems = [], include
     return {
       name: m.name,
       missingQty: 1,
+      ownedQty: 0,
+      freeQty: 0,
+      assignedQty: 0,
+      assignedDecks: [],
+      availabilityStatus: 'missing',
       requiredQty: 1,
       category: m.category,
       synergy: m.synergy,

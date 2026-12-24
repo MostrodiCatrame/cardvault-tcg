@@ -183,6 +183,7 @@ class FourLevelCatalogStore {
       legacySyncedAtMs: 0,
       legacyLastUpdated: '',
       legacyLastUpdatedIso: '',
+      lastScheduledPriceScanAt: null,
       processedOpIds: [],
       concepts: {},          // conceptId -> CardConcept
       sets: {},              // setId -> { setId, gameId, setCode, setName, hydratedFull: bool }
@@ -612,6 +613,7 @@ class FourLevelCatalogStore {
         ...(raw.ygoprodeckUrl ? { ygoprodeckUrl: raw.ygoprodeckUrl } : {}),
         cardmarketSearchKey: `${setCode}-${collectorNumber}`
       },
+      ...(existingVar.priceStats ? { priceStats: existingVar.priceStats } : {}),
       priceCache: {
         cmMin,
         cmTrend,
@@ -693,6 +695,7 @@ class FourLevelCatalogStore {
         variantId,
         language: canonicalLang,
         quantity: nextQty,
+        deckAssignments: this.normalizeDeckAssignments(existing?.deckAssignments, nextQty),
         roiSignature: mergedRoi,
         updatedAt: new Date().toISOString()
       };
@@ -938,6 +941,7 @@ class FourLevelCatalogStore {
       this.data.inventory[invId] = {
         ...existingInv,
         quantity: nextQty,
+        deckAssignments: this.normalizeDeckAssignments(existingInv.deckAssignments, nextQty),
         roiSignature: mergedRoi,
         updatedAt: new Date().toISOString()
       };
@@ -1237,6 +1241,82 @@ class FourLevelCatalogStore {
     return bestMatch;
   }
 
+  normalizeDeckAssignments(rawAssignments, maxQty = Infinity) {
+    if (!Array.isArray(rawAssignments) || rawAssignments.length === 0) return [];
+    const merged = [];
+    const byLower = new Map();
+    for (const entry of rawAssignments) {
+      if (!entry || typeof entry !== 'object') continue;
+      const deckName = String(entry.deckName || '').trim();
+      const qty = Math.floor(Number(entry.qty) || 0);
+      if (!deckName || qty < 1) continue;
+      const key = deckName.toLowerCase();
+      if (byLower.has(key)) {
+        merged[byLower.get(key)].qty += qty;
+      } else {
+        byLower.set(key, merged.length);
+        merged.push({ deckName, qty });
+      }
+    }
+    if (!Number.isFinite(maxQty) || maxQty < 0) {
+      return maxQty === 0 ? [] : merged;
+    }
+    let total = merged.reduce((s, a) => s + a.qty, 0);
+    if (total <= maxQty) return merged;
+    let excess = total - maxQty;
+    for (let i = merged.length - 1; i >= 0 && excess > 0; i--) {
+      const take = Math.min(merged[i].qty, excess);
+      merged[i].qty -= take;
+      excess -= take;
+    }
+    return merged.filter((a) => a.qty > 0);
+  }
+
+  updateVariantPriceStats(variant, newPrice, prevPrice = null, nowIso = new Date().toISOString()) {
+    const numNew = Number(newPrice);
+    if (!variant || !Number.isFinite(numNew) || numNew <= 0) return null;
+    const roundedNew = Number(numNew.toFixed(2));
+    const currentPrice = prevPrice !== null && prevPrice !== undefined
+      ? Number(prevPrice) || 0
+      : Number(
+          variant.priceCache?.marketAvgEur ||
+          variant.priceCache?.cmTrend ||
+          variant.priceCache?.ctTrend ||
+          variant.priceCache?.cmMin ||
+          variant.priceCache?.ctMin ||
+          0
+        ) || 0;
+
+    const stats = { ...(variant.priceStats || {}) };
+    if (currentPrice > 0 && roundedNew !== Number(currentPrice.toFixed(2))) {
+      stats.previousEur = Number(currentPrice.toFixed(2));
+      stats.lastDeltaEur = Number((roundedNew - currentPrice).toFixed(2));
+      stats.lastDeltaPct = Number((((roundedNew - currentPrice) / currentPrice) * 100).toFixed(1));
+    }
+    if (!stats.minEur || stats.minEur <= 0 || roundedNew < stats.minEur) {
+      stats.minEur = roundedNew;
+      stats.minAt = nowIso;
+    }
+    if (!stats.maxEur || stats.maxEur <= 0 || roundedNew > stats.maxEur) {
+      stats.maxEur = roundedNew;
+      stats.maxAt = nowIso;
+    }
+    stats.lastScannedAt = nowIso;
+
+    const dayKey = nowIso.slice(0, 10);
+    const history = Array.isArray(stats.history) ? stats.history.map((h) => ({ ...h })) : [];
+    if (history.length > 0 && history[history.length - 1].d === dayKey) {
+      history[history.length - 1].p = roundedNew;
+    } else {
+      history.push({ d: dayKey, p: roundedNew });
+    }
+    stats.history = history.slice(-12);
+
+    variant.priceStats = stats;
+    this._dirty.variants.add(variant.variantId);
+    return stats;
+  }
+
   /**
    * Restituisce l'inventario arricchito per il compartimento attivo (Zero silos ciechi, isolamento logico per gameId)
    */
@@ -1251,8 +1331,14 @@ class FourLevelCatalogStore {
         const variant = this.data.variants[inv.variantId] || {};
         const slot = this.data.expansionSlots[inv.slotId] || {};
         const concept = this.data.concepts[inv.conceptId] || {};
+        const deckAssignments = this.normalizeDeckAssignments(inv.deckAssignments, inv.quantity);
+        const assignedQty = deckAssignments.reduce((s, a) => s + a.qty, 0);
+        const freeQty = Math.max(0, (Number(inv.quantity) || 0) - assignedQty);
         return {
           ...inv,
+          deckAssignments,
+          assignedQty,
+          freeQty,
           name: concept.localizedNames?.it || concept.canonicalName || 'Carta',
           englishName: concept.canonicalName || '',
           cardType: concept.cardType || '',
@@ -1278,6 +1364,7 @@ class FourLevelCatalogStore {
           ...(variant.priceCache?.priceSource ? { priceSource: variant.priceCache.priceSource } : {}),
           ...(variant.priceCache?.cmIsEstimate !== undefined ? { cmIsEstimate: Boolean(variant.priceCache.cmIsEstimate) } : {}),
           ...(variant.priceCache?.finishFallback ? { finishFallback: variant.priceCache.finishFallback } : {}),
+          ...(variant.priceStats ? { priceStats: variant.priceStats } : {}),
           price:
             Number(
               variant.priceCache?.marketAvgEur ||
@@ -1400,6 +1487,19 @@ class FourLevelCatalogStore {
     // Retrocompatibilità: mappe indicizzate per canonicalKey
     const ownedConceptQtyMap = new Map();
     const lowestPriceMap = new Map();
+    const assignmentsByConceptId = new Map();
+    const assignmentsByNormalizedCanonical = new Map();
+
+    const mergeDeckAssign = (map, key, assignments) => {
+      if (!key || !Array.isArray(assignments) || assignments.length === 0) return;
+      const list = map.get(key) || [];
+      for (const a of assignments) {
+        const existing = list.find((x) => x.deckName.toLowerCase() === a.deckName.toLowerCase());
+        if (existing) existing.qty += a.qty;
+        else list.push({ deckName: a.deckName, qty: a.qty });
+      }
+      map.set(key, list);
+    };
 
     // 1. Indice di risoluzione deterministico costruito dai CardConcept del compartimento
     for (const concept of Object.values(this.data.concepts)) {
@@ -1437,6 +1537,11 @@ class FourLevelCatalogStore {
       if (cKey) {
         ownedConceptQtyMap.set(cKey, (ownedConceptQtyMap.get(cKey) || 0) + inv.quantity);
       }
+      const normAssign = this.normalizeDeckAssignments(inv.deckAssignments, inv.quantity);
+      if (normAssign.length > 0) {
+        mergeDeckAssign(assignmentsByConceptId, cid, normAssign);
+        if (cKey) mergeDeckAssign(assignmentsByNormalizedCanonical, cKey, normAssign);
+      }
     }
 
     // 3. Prezzo minimo di mercato sullo stesso conceptId
@@ -1461,6 +1566,8 @@ class FourLevelCatalogStore {
     return {
       ownedByConceptId,
       lowestPriceByConceptId,
+      assignmentsByConceptId,
+      assignmentsByNormalizedCanonical,
       index: {
         byPasscode,
         byNormalizedCanonical,
