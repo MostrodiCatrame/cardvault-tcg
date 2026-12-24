@@ -178,11 +178,21 @@ const BATCH_MAX_ITEMS = 60;
 const BATCH_CONCURRENCY_LIMIT = 4;
 const BATCH_CODE_REGEX = /[A-Z0-9]{2,6}-[A-Z0-9]{1,8}/i;
 
-function getDefaultBatchLanguage(gameId, requestedDefault) {
-  if (requestedDefault && String(requestedDefault).trim()) {
-    return String(requestedDefault).trim().toUpperCase();
-  }
-  return gameId === 'yugioh' ? 'IT' : 'EN';
+const BATCH_ALLOWED_LANGUAGES = new Set(['IT', 'EN', 'JA', 'DE', 'FR', 'ES']);
+
+function normalizeBatchLanguage(raw) {
+  const up = String(raw || '').trim().toUpperCase();
+  if (!up) return null;
+  if (up === 'JP' || up === 'JPN' || up === 'JAPANESE') return 'JA';
+  if (up === 'SP' || up === 'SPA' || up === 'SPANISH' || up === 'ESP') return 'ES';
+  if (up === 'ITA' || up === 'ITALIAN' || up === 'ITALIANO') return 'IT';
+  if (up === 'ENG' || up === 'ENGLISH' || up === 'INGLESE') return 'EN';
+  return BATCH_ALLOWED_LANGUAGES.has(up) ? up : null;
+}
+
+function getDefaultBatchLanguage(_gameId, requestedDefault) {
+  if (requestedDefault === null || requestedDefault === undefined) return null;
+  return normalizeBatchLanguage(requestedDefault);
 }
 
 function parseBatchTagHints(tags, fallbackRarity = '') {
@@ -213,16 +223,9 @@ function parseBatchTagHints(tags, fallbackRarity = '') {
       finishHint = 'Normale';
       continue;
     }
-    if (/^(it|ita|italian|italiano)$/i.test(low)) {
-      languageHint = 'IT';
-      continue;
-    }
-    if (/^(en|eng|english|inglese)$/i.test(low)) {
-      languageHint = 'EN';
-      continue;
-    }
-    if (/^(de|fr|es|sp|pt|jp)$/i.test(low)) {
-      languageHint = low.toUpperCase();
+    const normLang = normalizeBatchLanguage(low);
+    if (normLang) {
+      languageHint = normLang;
       continue;
     }
     if (/^(1st|1st\s*ed(?:ition)?|prima\s*edizione)$/i.test(low)) {
@@ -269,7 +272,7 @@ function extractQuantityAndClean(text) {
   return { quantity: qty, cleaned };
 }
 
-function parseSingleBatchEntry({ rawSegment, gameId, defaultLang, nameHint = '', rarityCol = '' }) {
+function parseSingleBatchEntry({ rawSegment, gameId, defaultLang, nameHint = '', rarityCol = '', trailingLangHint = null }) {
   const bracketHints = [];
   let working = String(rawSegment || '').trim().replace(/[\[\(]([^\]\)]+)[\]\)]/g, (_, inner) => {
     const val = String(inner || '').trim();
@@ -308,6 +311,28 @@ function parseSingleBatchEntry({ rawSegment, gameId, defaultLang, nameHint = '',
     }
   }
 
+  // Estrai eventuale token lingua standalone in coda alla singola voce (es. "SOI-034 IT", "RAD-020 EN")
+  let inlineTrailingLang = trailingLangHint ? normalizeBatchLanguage(trailingLangHint) : null;
+  const trailingLangMatch = /\s+(IT|EN|JA|JP|DE|FR|ES|SP)$/i.exec(working);
+  if (trailingLangMatch) {
+    const candidateLang = normalizeBatchLanguage(trailingLangMatch[1]);
+    if (candidateLang) {
+      if (!inlineTrailingLang) inlineTrailingLang = candidateLang;
+      working = working.slice(0, trailingLangMatch.index).trim();
+    }
+  }
+
+  if (cleanRarityCol) {
+    const rarTrailingLangMatch = /(?:^|\s)(IT|EN|JA|JP|DE|FR|ES|SP)$/i.exec(cleanRarityCol);
+    if (rarTrailingLangMatch) {
+      const candidateLang = normalizeBatchLanguage(rarTrailingLangMatch[1]);
+      if (candidateLang) {
+        if (!inlineTrailingLang) inlineTrailingLang = candidateLang;
+        cleanRarityCol = cleanRarityCol.slice(0, rarTrailingLangMatch.index).trim();
+      }
+    }
+  }
+
   const codeMatch = BATCH_CODE_REGEX.exec(working);
   let rawCode = codeMatch ? codeMatch[0].toUpperCase() : '';
   if (!rawCode) {
@@ -324,12 +349,12 @@ function parseSingleBatchEntry({ rawSegment, gameId, defaultLang, nameHint = '',
 
   const { finishHint, languageHint: tagLang, editionHint, rarityHint } = parseBatchTagHints(bracketHints, cleanRarityCol);
 
-  // Rileva lingua dal codice YGO (es. SOI-IT034 -> IT, SOI-EN034 -> EN)
+  // Rileva lingua dal codice YGO (es. SOI-IT034 -> IT, BLGG-EN140 -> EN)
   let codeLang = null;
   if (gameId === 'yugioh') {
-    const ygoLangMatch = /^[A-Z0-9]{2,6}-(IT|EN|DE|FR|ES|SP|PT)[A-Z]{0,2}\d{1,4}$/i.exec(rawCode);
+    const ygoLangMatch = /^[A-Z0-9]{2,6}-(IT|EN|JA|JP|DE|FR|ES|SP)[A-Z]{0,2}\d{1,4}$/i.exec(rawCode);
     if (ygoLangMatch) {
-      codeLang = ygoLangMatch[1].toUpperCase();
+      codeLang = normalizeBatchLanguage(ygoLangMatch[1]);
     }
   }
 
@@ -340,7 +365,7 @@ function parseSingleBatchEntry({ rawSegment, gameId, defaultLang, nameHint = '',
     bracketHints,
     rarityHint,
     finishHint,
-    languageHint: tagLang || codeLang || defaultLang,
+    languageHint: codeLang || tagLang || inlineTrailingLang || defaultLang || null,
     editionHint: editionHint || (gameId === 'yugioh' ? '1st Edition' : 'Standard'),
     nameHint: cleanNameHint || null
   };
@@ -368,17 +393,27 @@ function parseBatchRawText(rawText, gameId, defaultLanguage) {
         }
       }
 
-      // Caso a): riga strutturata Nome, Codice, Rarità (2-3 colonne con un solo codice espansione)
+      // Caso a): riga strutturata Nome, Codice, Rarità[, Lingua] (2-4 colonne con un solo codice espansione)
       if (cols.length >= 2 && cols.length <= 4 && codeColIndices.length === 1) {
         const idx = codeColIndices[0];
         const nameHint = cols.slice(0, idx).join(', ');
-        const rarityCol = cols.slice(idx + 1).join(', ');
+        const afterCodeCols = cols.slice(idx + 1);
+        let trailingLangHint = null;
+        if (afterCodeCols.length > 0) {
+          const maybeLang = normalizeBatchLanguage(afterCodeCols[afterCodeCols.length - 1]);
+          if (maybeLang) {
+            trailingLangHint = maybeLang;
+            afterCodeCols.pop();
+          }
+        }
+        const rarityCol = afterCodeCols.join(', ');
         const parsed = parseSingleBatchEntry({
           rawSegment: cols[idx],
           gameId,
           defaultLang,
           nameHint,
-          rarityCol
+          rarityCol,
+          trailingLangHint
         });
         if (parsed) entries.push(parsed);
         continue;
@@ -414,7 +449,7 @@ async function mapWithConcurrency(items, limit, workerFn) {
 }
 
 function buildYgoCodeCandidates(rawCode, languageHint) {
-  const m = /^([A-Z0-9]{2,6})-(IT|DE|FR|ES|SP|PT|EN)?([A-Z]{0,2})(\d{1,4})$/i.exec(String(rawCode || '').trim());
+  const m = /^([A-Z0-9]{2,6})-(IT|DE|FR|ES|SP|PT|JA|JP|EN)?([A-Z]{0,2})(\d{1,4})$/i.exec(String(rawCode || '').trim());
   if (!m) {
     const norm = normalizeYgoSetCodeToEn(rawCode);
     const list = [];
@@ -424,23 +459,25 @@ function buildYgoCodeCandidates(rawCode, languageHint) {
     return { setCode: norm?.setCode || '', colNum: norm?.collectorNumber || '', displayCode: rawCode.toUpperCase(), lookupCodes: list };
   }
   const setCode = m[1].toUpperCase();
-  const langPart = m[2] ? m[2].toUpperCase() : '';
+  const langPart = m[2] ? (normalizeBatchLanguage(m[2]) || m[2].toUpperCase()) : '';
   const alphaPrefix = m[3] ? m[3].toUpperCase() : '';
   const digits = m[4];
   const padded3 = digits.length < 3 ? digits.padStart(3, '0') : digits;
   const numPadded = `${alphaPrefix}${padded3}`;
   const numRaw = `${alphaPrefix}${digits}`;
-  const effLang = langPart || (languageHint && /^[A-Z]{2}$/.test(languageHint) ? languageHint : 'IT');
+  const effLang = langPart || normalizeBatchLanguage(languageHint) || '';
 
-  const displayCode = `${setCode}-${effLang}${numPadded}`;
+  const displayCode = effLang ? `${setCode}-${effLang}${numPadded}` : `${setCode}-${numPadded}`;
   const lookupCodes = [];
   const push = (c) => {
     if (c && !lookupCodes.includes(c)) lookupCodes.push(c);
   };
   push(`${setCode}-EN${numPadded}`);
+  push(`${setCode}-IT${numPadded}`);
   push(`${setCode}-${numPadded}`);
   if (numRaw !== numPadded) {
     push(`${setCode}-EN${numRaw}`);
+    push(`${setCode}-IT${numRaw}`);
     push(`${setCode}-${numRaw}`);
   }
   return { setCode, colNum: numPadded, displayCode, lookupCodes };
@@ -587,7 +624,7 @@ function resolveRiftboundBatchItem(entry, catalog) {
       finish: fin,
       artVariant: treatment.artVariant,
       edition: 'Standard',
-      language: entry.languageHint || 'EN',
+      language: entry.languageHint || null,
       price: rbPrice.eurPrice > 0 ? rbPrice.eurPrice : null,
       isEstimate: Boolean(rbPrice.isEstimate),
       priceSource: rbPrice.eurPrice > 0 ? (rbPrice.isEstimate ? 'dotgg_usd_est' : 'dotgg_cm') : null,
@@ -641,7 +678,7 @@ async function resolveMtgBatchItem(entry) {
       finish: finishLabel,
       artVariant: treatment.artVariant,
       edition: 'Standard',
-      language: entry.languageHint || 'EN',
+      language: entry.languageHint || null,
       price: Number.isFinite(price) && price > 0 ? price : null,
       imageUrl: imgs.imageUrl,
       imageUrlLarge: imgs.imageUrlLarge,
@@ -694,7 +731,7 @@ async function resolvePokemonBatchItem(entry) {
     finish: fin,
     artVariant: 'standard',
     edition: 'Standard',
-    language: entry.languageHint || 'EN',
+    language: entry.languageHint || null,
     price,
     imageUrl,
     imageUrlLarge,
@@ -3385,37 +3422,49 @@ async function handleScannerRequest(req, res, ctx) {
           }
 
           const candidates = filterCandidatesByHints(rawCandidates, entry);
+          const needsLanguageChoice = !entry.languageHint;
+          const needsRarityChoice = candidates.length > 1;
 
           if (candidates.length === 0) {
             return {
               rawCode: entry.rawCode,
               quantity: entry.quantity,
-              languageHint: entry.languageHint,
+              languageHint: entry.languageHint || null,
               finishHint: entry.finishHint,
               rarityHint: entry.rarityHint,
+              needsLanguageChoice,
+              needsRarityChoice: false,
               status: 'not_found',
               error: `Nessuna carta trovata per codice "${entry.rawCode}" (${gameId})`
             };
           }
 
           if (candidates.length === 1) {
+            const selectedCandidate = {
+              ...candidates[0],
+              language: needsLanguageChoice ? null : entry.languageHint
+            };
             return {
               rawCode: entry.rawCode,
               quantity: entry.quantity,
-              languageHint: entry.languageHint,
+              languageHint: entry.languageHint || null,
               finishHint: entry.finishHint,
               rarityHint: entry.rarityHint,
-              status: 'ready',
-              selectedCandidate: candidates[0]
+              needsLanguageChoice,
+              needsRarityChoice: false,
+              status: needsLanguageChoice ? 'needs_choice' : 'ready',
+              selectedCandidate
             };
           }
 
           return {
             rawCode: entry.rawCode,
             quantity: entry.quantity,
-            languageHint: entry.languageHint,
+            languageHint: entry.languageHint || null,
             finishHint: entry.finishHint,
             rarityHint: entry.rarityHint,
+            needsLanguageChoice,
+            needsRarityChoice: true,
             status: 'needs_choice',
             candidates
           };
@@ -3423,9 +3472,11 @@ async function handleScannerRequest(req, res, ctx) {
           return {
             rawCode: entry.rawCode,
             quantity: entry.quantity,
-            languageHint: entry.languageHint,
+            languageHint: entry.languageHint || null,
             finishHint: entry.finishHint,
             rarityHint: entry.rarityHint,
+            needsLanguageChoice: !entry.languageHint,
+            needsRarityChoice: false,
             status: 'not_found',
             error: err?.message || 'Errore durante la risoluzione del codice'
           };
@@ -3484,13 +3535,21 @@ async function handleScannerRequest(req, res, ctx) {
       let totalCopiesAdded = 0;
 
       for (const entry of rawItems) {
-        const candidate = entry?.candidate;
+        const candidate = entry?.candidate || entry;
         if (!candidate || (!candidate.name && !candidate.englishName)) continue;
 
         const effectiveGame = normalizeCanonicalGameId(candidate.gameId || gameId);
         const qty = Math.min(99, Math.max(1, parseInt(entry.quantity ?? 1, 10) || 1));
-        const rawLang = entry.language || candidate.language || (effectiveGame === 'yugioh' ? 'IT' : 'EN');
-        const canonicalLang = normalizeCanonicalLanguage(rawLang, effectiveGame);
+        const rawLang = entry.language ?? candidate.language;
+        const explicitLang = normalizeBatchLanguage(rawLang);
+        if (!explicitLang) {
+          sendJson(res, 400, {
+            success: false,
+            error: `Lingua esplicita valida obbligatoria per ogni carta confermata (${candidate.code || candidate.name || 'item'}).`
+          });
+          return true;
+        }
+        const canonicalLang = normalizeCanonicalLanguage(explicitLang, effectiveGame);
         const langIso = /en/i.test(canonicalLang) ? 'en' : 'it';
 
         const rawRarity = String(candidate.rarity || 'Common').trim();
@@ -3511,7 +3570,17 @@ async function handleScannerRequest(req, res, ctx) {
           ? (rawArt || 'standard')
           : (rawArt === 'extended' ? 'extended' : 'standard');
 
-        const rawCodeUpper = String(candidate.code || `${candidate.setCode || 'MISC'}-${candidate.collectorNumber || '001'}`).trim().toUpperCase();
+        let rawCodeUpper = String(candidate.code || `${candidate.setCode || 'MISC'}-${candidate.collectorNumber || '001'}`).trim().toUpperCase();
+        if (effectiveGame === 'yugioh') {
+          const ygoLangCodeMatch = /^([A-Z0-9]{2,6})-(IT|EN|JA|DE|FR|ES)?([A-Z]{0,2})(\d{1,4})$/i.exec(rawCodeUpper);
+          if (ygoLangCodeMatch && !ygoLangCodeMatch[2]) {
+            const sc = ygoLangCodeMatch[1].toUpperCase();
+            const alpha = ygoLangCodeMatch[3] ? ygoLangCodeMatch[3].toUpperCase() : '';
+            const digits = ygoLangCodeMatch[4];
+            const padded = digits.length < 3 ? digits.padStart(3, '0') : digits;
+            rawCodeUpper = `${sc}-${explicitLang}${alpha}${padded}`;
+          }
+        }
         const expCode = String(candidate.setCode || rawCodeUpper.split('-')[0] || 'MISC').trim().toUpperCase();
         const colNum = String(candidate.collectorNumber || rawCodeUpper.split('-').slice(1).join('-') || '001').trim();
         const imgSmall = effectiveGame === 'riftbound'
